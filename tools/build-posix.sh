@@ -172,7 +172,6 @@ build_release_win() {
         "${APP_EMBEDS[@]}" \
         --target win-x64 \
         -Oz --strip \
-        --libpath "$ROOT_DIR/native/win-x64" \
         --link-obj "$crt_obj" \
         --subsystem windows \
         --icon "$ROOT_DIR/packaging/icons/DiskButler.ico" \

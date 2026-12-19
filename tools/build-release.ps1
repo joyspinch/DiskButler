@@ -15,7 +15,7 @@ try {
     New-Item -ItemType Directory -Force $folder | Out-Null
     $dest = "$folder/DiskButler"
     if ($Target -eq 'win-x64') {
-        $opts += @('--libpath', "$PWD/native/win-x64", '--subsystem', 'windows', '--icon', 'packaging/icons/DiskButler.ico')
+        $opts += @('--subsystem', 'windows', '--icon', 'packaging/icons/DiskButler.ico')
         $dest += '.exe'
     } elseif ($Target -eq 'linux-x64') {
         $opts += '--emit-obj'

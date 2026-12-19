@@ -43,7 +43,7 @@
 
 ## 构建与验证
 
-使用带 `Zan.Gui`、`Zan.Gui.Markup`、`Zan.Gui.Workplace`、`Zan.Gui.Testing`、`Zan.Gui.Charts`、`Zan.Gui.DataTable`、`Zan.Desktop`、`Zan.Diagnostics` 和 `Zan.Json` 包的 Zan SDK。以下 PowerShell 命令在项目根目录运行，`$sdk` 指向本机 SDK 源码构建目录。Windows 需要项目附带的 Restart Manager 导入库。
+使用带 `Zan.Gui`、`Zan.Gui.Markup`、`Zan.Gui.Workplace`、`Zan.Gui.Testing`、`Zan.Gui.Charts`、`Zan.Gui.DataTable`、`Zan.Desktop`、`Zan.Diagnostics` 和 `Zan.Json` 包的 Zan SDK。以下 PowerShell 命令在项目根目录运行，`$sdk` 指向本机 SDK 源码构建目录。
 
 ### 生成精简发布包
 
@@ -68,17 +68,16 @@ python tools/package-release.py
 $sdk = 'D:/project/zan-lang'
 $zanc = "$sdk/build/zanc.exe"
 $common = @('--auto-stdlib', '--pkg-dir', "$sdk/packages", '--embed', 'rules/knowledge.json=rules/knowledge.json', '-O0')
-$win = @('--libpath', "$PWD/native/win-x64")
 $html = @('--embed', 'src/DiskButler.html=src/DiskButler.html', '--embed', 'assets=assets')
 New-Item -ItemType Directory -Force build/local | Out-Null
-& $zanc src @common @html @win --target win-x64 --icon packaging/icons/DiskButler.ico --subsystem windows -o build/local/DiskButler.exe
+& $zanc src @common @html --target win-x64 --icon packaging/icons/DiskButler.ico --subsystem windows -o build/local/DiskButler.exe
 # 生成本机 SDK 对应的 Linux 运行时缓存，再链接动态加载系统图形库的桌面程序。
 & $zanc src @common @html --target linux-x64 -o build/local/DiskButler-static
 & $zanc src @common @html --target linux-x64 --emit-obj -o build/local/DiskButler-linux.o
 $rt = wsl.exe -d Ubuntu -e wslpath -a "$sdk/build/rt_cache/linux-x64"
 wsl.exe -d Ubuntu -e bash tools/link-linux.sh $rt
 & $zanc src @common @html --target macos-arm64 -o build/local/DiskButler-macos-arm64
-& $zanc tests/SafetyTests.zan src/Engine src/Models src/Platform @common @win --target win-x64 -o build/local/SafetyTests.exe
+& $zanc tests/SafetyTests.zan src/Engine src/Models src/Platform @common --target win-x64 -o build/local/SafetyTests.exe
 & ./build/local/SafetyTests.exe
 ```
 

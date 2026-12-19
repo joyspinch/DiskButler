@@ -94,22 +94,66 @@ public partial class PlatformFs {
     [DllImport("shell32", EntryPoint = "SHFileOperationW")]
     private static extern int WinSHFileOperationW(nint lpFileOp);
 
-    [DllImport("rstrtmgr", EntryPoint = "RmStartSession")]
-    private static extern int WinRmStartSession(nint pSessionHandle, int dwSessionFlags, nint strSessionKey);
+    // Restart Manager（rstrtmgr.dll）采用纯 Zan 运行时动态加载，无需静态导入库 librstrtmgr.a。
+    private static readonly object rmLock = new object();
+    private static bool rmResolved = false;
+    private static nint rmModule = 0;
+    private static nint rmStartFn = 0;
+    private static nint rmRegisterFn = 0;
+    private static nint rmGetListFn = 0;
+    private static nint rmEndFn = 0;
 
-    [DllImport("rstrtmgr", EntryPoint = "RmRegisterResources")]
-    private static extern int WinRmRegisterResources(
+    private static bool EnsureRestartManager() {
+        lock (PlatformFs.rmLock) {
+            if (PlatformFs.rmResolved) {
+                return PlatformFs.rmStartFn != 0
+                    && PlatformFs.rmRegisterFn != 0
+                    && PlatformFs.rmGetListFn != 0
+                    && PlatformFs.rmEndFn != 0;
+            }
+            PlatformFs.rmResolved = true;
+            nint mod = Interop.Load("rstrtmgr.dll");
+            if (mod == 0) { return false; }
+            PlatformFs.rmModule = mod;
+            PlatformFs.rmStartFn = Interop.Symbol(mod, "RmStartSession");
+            PlatformFs.rmRegisterFn = Interop.Symbol(mod, "RmRegisterResources");
+            PlatformFs.rmGetListFn = Interop.Symbol(mod, "RmGetList");
+            PlatformFs.rmEndFn = Interop.Symbol(mod, "RmEndSession");
+            return PlatformFs.rmStartFn != 0
+                && PlatformFs.rmRegisterFn != 0
+                && PlatformFs.rmGetListFn != 0
+                && PlatformFs.rmEndFn != 0;
+        }
+    }
+
+    private static int WinRmStartSession(nint pSessionHandle, int dwSessionFlags, nint strSessionKey) {
+        if (!PlatformFs.EnsureRestartManager()) { return -1; }
+        RmStartSessionFn fn = (RmStartSessionFn)PlatformFs.rmStartFn;
+        return fn(pSessionHandle, dwSessionFlags, strSessionKey);
+    }
+
+    private static int WinRmRegisterResources(
         int dwSessionHandle, int nFiles, nint rgsFileNames,
         int nApplications, nint rgApplications,
-        int nServices, nint rgsServiceNames);
+        int nServices, nint rgsServiceNames) {
+        if (!PlatformFs.EnsureRestartManager()) { return -1; }
+        RmRegisterResourcesFn fn = (RmRegisterResourcesFn)PlatformFs.rmRegisterFn;
+        return fn(dwSessionHandle, nFiles, rgsFileNames, nApplications, rgApplications, nServices, rgsServiceNames);
+    }
 
-    [DllImport("rstrtmgr", EntryPoint = "RmGetList")]
-    private static extern int WinRmGetList(
+    private static int WinRmGetList(
         int dwSessionHandle, nint pnProcInfoNeeded, nint pnProcInfo,
-        nint rgAffectedApps, nint lpdwRebootReasons);
+        nint rgAffectedApps, nint lpdwRebootReasons) {
+        if (!PlatformFs.EnsureRestartManager()) { return -1; }
+        RmGetListFn fn = (RmGetListFn)PlatformFs.rmGetListFn;
+        return fn(dwSessionHandle, pnProcInfoNeeded, pnProcInfo, rgAffectedApps, lpdwRebootReasons);
+    }
 
-    [DllImport("rstrtmgr", EntryPoint = "RmEndSession")]
-    private static extern int WinRmEndSession(int dwSessionHandle);
+    private static int WinRmEndSession(int dwSessionHandle) {
+        if (!PlatformFs.EnsureRestartManager()) { return -1; }
+        RmEndSessionFn fn = (RmEndSessionFn)PlatformFs.rmEndFn;
+        return fn(dwSessionHandle);
+    }
     #endif
 
     // 判断路径是否为固定磁盘（DRIVE_FIXED = 3）
@@ -873,6 +917,7 @@ public partial class PlatformFs {
         List<LockHolder> result = new List<LockHolder>();
         #if WINDOWS
         if (filePaths == null || filePaths.Count == 0) { return result; }
+        if (!PlatformFs.EnsureRestartManager()) { return result; }
         int cap = filePaths.Count > 32 ? 32 : filePaths.Count;
         nint sessHandleBuf = NativeMemory.Alloc(4);
         nint sessKeyBuf = NativeMemory.Alloc(128);
@@ -968,6 +1013,18 @@ public partial class PlatformFs {
         #endif
     }
 }
+
+#if WINDOWS
+delegate int RmStartSessionFn(nint pSessionHandle, int dwSessionFlags, nint strSessionKey);
+delegate int RmRegisterResourcesFn(
+    int dwSessionHandle, int nFiles, nint rgsFileNames,
+    int nApplications, nint rgApplications,
+    int nServices, nint rgsServiceNames);
+delegate int RmGetListFn(
+    int dwSessionHandle, nint pnProcInfoNeeded, nint pnProcInfo,
+    nint rgAffectedApps, nint lpdwRebootReasons);
+delegate int RmEndSessionFn(int dwSessionHandle);
+#endif
 
 [ThreadSafe]
 sealed class SubtreeMeasurePool {
