@@ -1,0 +1,631 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Desktop.Management;
+using DiskButler.Models;
+
+namespace DiskButler.Platform;
+
+#if !WINDOWS
+
+// PlatformFs POSIX 扩展：挂载点/卷枚举、回收站（FreeDesktop / macOS 废纸篓）、
+// 符号链接、原子保权复制与进程占用查询。
+public partial class PlatformFs {
+    // 挂载表：Linux 读 /proc/mounts，macOS 解析 mount 输出
+    public static List<MountEntry> PosixMounts() {
+        List<MountEntry> list = new List<MountEntry>();
+        #if LINUX
+        string txt = "";
+        try {
+            txt = File.ReadAllText("/proc/mounts");
+        } catch (Exception _ex) {
+            return list;
+        }
+        List<string> lines = txt.Replace("\r", "").Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            List<string> f = lines[i].Split(" ");
+            if (f.Count < 3 || f[1] == "") { continue; }
+            list.Add(new MountEntry(PlatformFs.UnescapeMountText(f[0]), PlatformFs.UnescapeMountText(f[1]), f[2]));
+        }
+        #elif MACOS
+        List<string> args = new List<string>();
+        ProcessResult r = Process.CaptureSafe("mount", args);
+        if (!r.Ok() || r.lines == null) { return list; }
+        for (int i = 0; i < r.lines.Count; i = i + 1) {
+            string line = r.lines[i];
+            if (line == null) { continue; }
+            int on = line.IndexOf(" on ", 0);
+            if (on < 0) { continue; }
+            int par = line.IndexOf(" (", on);
+            if (par < 0 || line.Length < par + 3 || (line[line.Length - 1] & 255) != 41) { continue; }
+            string types = line.Substring(par + 2, line.Length - par - 3);
+            int comma = types.IndexOf(",", 0);
+            if (comma >= 0) { types = types.Substring(0, comma); }
+            list.Add(new MountEntry(line.Substring(0, on), line.Substring(on + 4, par - on - 4), types.ToLower()));
+        }
+        #endif
+        return list;
+    }
+
+    // /proc/mounts 对空格等字符使用八进制转义（\040 = 空格，\134 = 反斜杠）
+    private static string UnescapeMountText(string s) {
+        if (s == null || !s.Contains("\\")) { return s; }
+        string oct = "01234567";
+        string outp = "";
+        int i = 0;
+        while (i < s.Length) {
+            bool escaped = false;
+            if ((s[i] & 255) == 92 && i + 3 < s.Length) {
+                int v = 0;
+                bool ok = true;
+                for (int k = 1; k <= 3 && ok; k = k + 1) {
+                    int idx = oct.IndexOf(s.Substring(i + k, 1), 0);
+                    if (idx < 0) { ok = false; } else { v = v * 8 + idx; }
+                }
+                if (ok) {
+                    byte[] one = new byte[1];
+                    one[0] = (byte)v;
+                    outp = outp + one.ToStr(0, 1);
+                    i = i + 4;
+                    escaped = true;
+                }
+            }
+            if (!escaped) {
+                outp = outp + s.Substring(i, 1);
+                i = i + 1;
+            }
+        }
+        return outp;
+    }
+
+    // 找出包含 path 的挂载点（最长前缀）
+    public static MountEntry? FindMount(string path) {
+        List<MountEntry> mounts = PlatformFs.PosixMounts();
+        MountEntry? best = null;
+        for (int i = 0; i < mounts.Count; i = i + 1) {
+            string mp = mounts[i].mountPoint;
+            bool under = mp == "/" ? path.StartsWith("/") : (path == mp || path.StartsWith(mp + "/"));
+            if (under && (best == null || mp.Length > best.mountPoint.Length)) { best = mounts[i]; }
+        }
+        return best;
+    }
+
+    public static string PosixNormalizeVolumeRoot(string root) {
+        if (root == null) { return ""; }
+        string s = root.Trim();
+        if (s == "" || !s.StartsWith("/")) { return ""; }
+        return PlatformPaths.TrimDir(s);
+    }
+
+    // 可作为“一个卷”呈现给用户的挂载点：
+    //   Linux：真实磁盘文件系统上的挂载，且不是 U 盘 / 存储卡
+    //   macOS：根卷与 /Volumes 下除系统内部卷以外的卷（外接盘另行用 diskutil 识别）
+    public static bool CanReceiveMigration(string source, string target) {
+        string parent = target;
+        while (!Directory.Exists(parent)) {
+            if (PlatformFs.PosixGetFileAttrs(parent) != -1) { return false; }
+            int slash = parent.LastIndexOf("/");
+            if (slash < 0 || parent == "/") { return false; }
+            parent = slash == 0 ? "/" : parent.Substring(0, slash);
+        }
+        return PlatformFs.PosixAccess(parent, 3) == 0 && !PlatformFs.SameDevice(source, parent);
+    }
+
+    public static bool PosixIsFixedVolume(string root) {
+        string r = PlatformFs.PosixNormalizeVolumeRoot(root);
+        if (r == "") { return false; }
+        #if MACOS
+        if (r == "/") { return true; }
+        if (!r.StartsWith("/Volumes/")) { return false; }
+        string leaf = r.Substring(9).ToUpper();
+        if (leaf == "" || leaf.Contains("/") || leaf == "RECOVERY" || leaf.Contains("PREBOOT") || leaf == "VM" || leaf == "UPDATE") {
+            return false;
+        }
+        return !Directory.IsSymlink(r) && !PlatformFs.MacIsExternalVolume(r);
+        #else
+        MountEntry? m = PlatformFs.FindMount(r);
+        if (m == null || !PlatformFs.IsRealDiskFs(m.fsType)) { return false; }
+        if (m.mountPoint != "/" && PlatformFs.SameDevice(m.mountPoint, "/")) { return false; }
+        if (m.mountPoint.StartsWith("/usr/") || m.mountPoint.StartsWith("/etc/") || m.mountPoint.StartsWith("/boot/")) { return false; }
+        return !PlatformFs.IsRemovableDevice(m.device);
+        #endif
+    }
+
+    // 真实的本地磁盘文件系统。伪文件系统、网络盘、虚拟机共享目录（9p / virtiofs）种类繁多且不断出新，
+    // 黑名单总会漏（WSL 里就有 none / rootfs / drivers 几种），所以对“可以在上面扫描、清理、搬家”的卷只认这份白名单。
+    private static bool IsRealDiskFs(string fsType) {
+        string fs = fsType.ToLower();
+        return fs.StartsWith("ext") || fs == "xfs" || fs == "btrfs" || fs.StartsWith("zfs") || fs == "f2fs"
+            || fs == "jfs" || fs == "reiserfs" || fs == "bcachefs" || fs == "nilfs2" || fs == "ubifs"
+            || fs == "ntfs" || fs == "ntfs3" || fs == "fuseblk" || fs == "vfat" || fs == "exfat" || fs == "msdos";
+    }
+
+    // U 盘 / 存储卡：/sys/block/<磁盘>/removable 为 1。查不到（LVM、加密卷、ZFS 数据集）按内置盘处理
+    private static bool IsRemovableDevice(string device) {
+        if (device == null || !device.StartsWith("/dev/")) { return false; }
+        string disk = device.Substring(device.LastIndexOf("/") + 1);
+        // 分区名还原成磁盘名：sdb1 -> sdb，nvme0n1p2 -> nvme0n1，mmcblk0p1 -> mmcblk0
+        while (disk.Length > 0 && disk[disk.Length - 1] >= 48 && disk[disk.Length - 1] <= 57) {
+            disk = disk.Substring(0, disk.Length - 1);
+        }
+        if (disk.EndsWith("p")) { disk = disk.Substring(0, disk.Length - 1); }
+        if (disk == "") { return false; }
+        string flag = "";
+        try {
+            flag = File.ReadAllText("/sys/block/" + disk + "/removable").Trim();
+        } catch (Exception _ex) {
+            return false;
+        }
+        return flag == "1";
+    }
+
+    // macOS：用 diskutil 区分外接盘（U 盘、移动硬盘）。查不到或输出不认识时按内置盘处理——
+    // 宁可少拦一次，也不把用户的内置盘误判成外接盘
+    private static bool MacIsExternalVolume(string mountPoint) {
+        List<string> args = new List<string>();
+        args.Add("info");
+        args.Add(mountPoint);
+        ProcessResult pr = Process.CaptureSafe("diskutil", args, 4000);
+        if (pr == null || pr.lines == null) { return false; }
+        for (int i = 0; i < pr.lines.Count; i = i + 1) {
+            string line = pr.lines[i].Trim().ToLower();
+            if ((line.StartsWith("internal:") && line.EndsWith("no"))
+                || (line.StartsWith("ejectable:") && line.EndsWith("yes"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static List<string> PosixListVolumes() {
+        List<string> result = new List<string>();
+        List<DiskUsage> drives = Storage.Drives();
+        for (int i = 0; i < drives.Count; i = i + 1) {
+            string norm = PlatformFs.PosixNormalizeVolumeRoot(drives[i].name);
+            if (norm != "" && drives[i].totalBytes > 0L && PlatformFs.PosixIsFixedVolume(norm) && !result.Contains(norm)) {
+                result.Add(norm);
+            }
+        }
+        // 根卷在前，其余按路径长度升序（父挂载点先于子挂载点）
+        for (int i = 1; i < result.Count; i = i + 1) {
+            string cur = result[i];
+            int j = i - 1;
+            while (j >= 0 && result[j].Length > cur.Length) {
+                result[j + 1] = result[j];
+                j = j - 1;
+            }
+            result[j + 1] = cur;
+        }
+        return result;
+    }
+
+    public static string PosixGetFileSystemName(string root) {
+        string r = PlatformFs.PosixNormalizeVolumeRoot(root);
+        if (r == "") { return ""; }
+        MountEntry? m = PlatformFs.FindMount(r);
+        return m == null ? "" : m.fsType;
+    }
+
+    // 目标卷是否支持创建符号链接（空间搬家在 macOS / Linux 上用符号链接替代 NTFS 联接点）。
+    // 只放行明确支持本地符号链接的文件系统；FAT / exFAT / SMB / 未知类型一律视为不支持，宁可拒绝也不搬坏。
+    public static bool PosixVolumeSupportsLinks(string root) {
+        string fs = PlatformFs.PosixGetFileSystemName(root).ToLower();
+        if (fs == "") { return false; }
+        return fs.StartsWith("ext") || fs == "xfs" || fs == "btrfs" || fs.StartsWith("zfs")
+            || fs == "f2fs" || fs == "jfs" || fs == "reiserfs" || fs == "bcachefs" || fs == "ubifs"
+            || fs.StartsWith("apfs") || fs.StartsWith("hfs") || fs.StartsWith("nfs")
+            || fs == "afs" || fs == "ceph" || fs == "lustre" || fs == "glusterfs"
+            || fs == "tmpfs" || fs == "overlay";
+    }
+
+    // 卷容量。macOS 的根卷只是只读系统快照，用户数据在同容器的 Data 卷上，
+    // 因此“系统卷”已用量取同一 APFS 容器内各卷已用量之和，可用量取根卷的可用空间。
+    public static DiskUsage PosixVolumeUsage(string root) {
+        DiskUsage u = Storage.Usage(root);
+        #if MACOS
+        string r = PlatformFs.PosixNormalizeVolumeRoot(root);
+        if (r == "/") {
+            long used = 0L;
+            List<DiskUsage> all = Storage.Drives();
+            for (int i = 0; i < all.Count; i = i + 1) {
+                if (all[i].name.StartsWith("/Volumes/")) { continue; }
+                long part = all[i].totalBytes - all[i].freeBytes;
+                if (part > 0L) { used = used + part; }
+            }
+            if (used > 0L) {
+                u.name = root;
+                u.availBytes = Storage.Usage("/").availBytes;
+                u.freeBytes = u.availBytes;
+                u.totalBytes = used + u.availBytes;
+            }
+        }
+        #endif
+        return u;
+    }
+
+    // 回收站位置：Linux 遵循 FreeDesktop Trash 规范，macOS 用 Finder 的废纸篓；
+    // 文件不在主目录所在卷上时，用该卷顶部按用户分目录的回收站。
+    private static string HomeTrashDir() {
+        string home = PlatformPaths.HomeDir();
+        #if MACOS
+        return home + "/.Trash";
+        #else
+        string dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        if (dataHome == null || dataHome == "") { dataHome = home + "/.local/share"; }
+        return dataHome + "/Trash";
+        #endif
+    }
+
+    private static string VolumeTrashDir(MountEntry m) {
+        string uid = Convert.ToString(PlatformFs.PosixGetuid());
+        #if MACOS
+        return m.mountPoint + "/.Trashes/" + uid;
+        #else
+        return m.mountPoint + "/.Trash-" + uid;
+        #endif
+    }
+
+    private static string TrashFiles(string trash) {
+        #if MACOS
+        return trash;
+        #else
+        return trash + "/files";
+        #endif
+    }
+
+    // 与 rootPath 关联的全部回收站目录（返回其 files 子目录；rootPath 为空表示全部卷）
+    private static List<string> TrashFileDirs(string rootPath) {
+        List<string> dirs = new List<string>();
+        string home = PlatformPaths.HomeDir();
+        string homeTrash = PlatformFs.HomeTrashDir();
+        string target = rootPath == null ? "" : PlatformFs.PosixNormalizeVolumeRoot(rootPath);
+        if (target == "" || target == home || PlatformFs.SameDevice(target, home)) {
+            dirs.Add(PlatformFs.TrashFiles(homeTrash));
+        }
+        if (target != "" && target != home && !PlatformFs.SameDevice(target, home)) {
+            MountEntry? m = PlatformFs.FindMount(target);
+            if (m != null) { dirs.Add(PlatformFs.TrashFiles(PlatformFs.VolumeTrashDir(m))); }
+        }
+        return dirs;
+    }
+
+    private static string TrashDirFor(string absPath) {
+        string home = PlatformPaths.HomeDir();
+        if (PlatformFs.SameDevice(absPath, home)) { return PlatformFs.HomeTrashDir(); }
+        MountEntry? m = PlatformFs.FindMount(absPath);
+        if (m == null) { return ""; }
+        return PlatformFs.VolumeTrashDir(m);
+    }
+
+    // [Trash Info] 的 Path 字段：除保留字符外全部按 UTF-8 字节做百分号编码
+    private static string PercentEncodeUtf8(string s) {
+        string hex = "0123456789ABCDEF";
+        string outp = "";
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            bool plain = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+                || c == 45 || c == 46 || c == 95 || c == 126 || c == 47;
+            if (plain) {
+                outp = outp + s.Substring(i, 1);
+            } else {
+                outp = outp + "%" + hex.Substring((c >> 4) & 15, 1) + hex.Substring(c & 15, 1);
+            }
+        }
+        return outp;
+    }
+
+    public static long PosixQueryRecycleBinBytes(string rootPath) {
+        long total = 0L;
+        List<string> dirs = PlatformFs.TrashFileDirs(rootPath);
+        long[] bf = new long[2];
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            PlatformFs.FastMeasureSubtree(dirs[i], 0L, null, bf);
+            total = total + bf[0];
+        }
+        return total;
+    }
+
+    public static bool PosixEmptyRecycleBin(string rootPath) {
+        List<string> dirs = PlatformFs.TrashFileDirs(rootPath);
+        bool ok = true;
+        bool touched = false;
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            #if MACOS
+            string trashRoot = dirs[i];
+            #else
+            string trashRoot = dirs[i].Substring(0, dirs[i].Length - 6);
+            #endif
+            for (int part = 0; part < 2; part = part + 1) {
+                #if MACOS
+                if (part == 1) { break; }
+                #endif
+                string sub = part == 0 ? "/files" : "/info";
+                string dir = part == 0 ? dirs[i] : trashRoot + sub;
+                if (!PlatformFs.PlainPath(dir)) { return false; }
+                if (!Directory.Exists(dir)) { continue; }
+                List<string> entries = Directory.GetPaths(dir);
+                for (int j = 0; j < entries.Count; j = j + 1) {
+                    touched = true;
+                    if (!Directory.DeleteRecursive(entries[j])) { ok = false; }
+                }
+            }
+        }
+        return ok && touched;
+    }
+
+    public static bool PosixMoveToRecycleBin(string path) {
+        if (path == null || path.Length == 0) { return false; }
+        string abs = PlatformPaths.TrimDir(PlatformPaths.ToAbsolute(path));
+        if (abs == "" || PlatformPaths.IsRoot(abs) || PlatformFs.PosixGetFileAttrs(abs) == -1) { return false; }
+        string trash = PlatformFs.TrashDirFor(abs);
+        if (trash == "") { return false; }
+        string filesDir = PlatformFs.TrashFiles(trash);
+        if (!PlatformFs.PlainPath(filesDir) || abs.StartsWith(trash + "/")) { return false; }
+        string infoDir = trash + "/info";
+        Directory.CreateDirectoryRecursive(filesDir);
+        #if !MACOS
+        if (!PlatformFs.PlainPath(infoDir)) { return false; }
+        Directory.CreateDirectoryRecursive(infoDir);
+        #endif
+        if (!Directory.Exists(filesDir)) { return false; }
+        if (PlatformFs.PosixAccess(trash, 2) != 0) { return false; }
+        string leaf = Path.GetFileName(abs);
+        if (leaf == "" || leaf == "." || leaf == "..") { return false; }
+        string name = leaf;
+        int n = 1;
+        while (PlatformFs.PosixGetFileAttrs(filesDir + "/" + name) != -1
+            #if !MACOS
+            || PlatformFs.PosixGetFileAttrs(infoDir + "/" + name + ".trashinfo") != -1
+            #endif
+            ) {
+            name = leaf + "." + Convert.ToString(n);
+            n = n + 1;
+            if (n > 9999) { return false; }
+        }
+        #if MACOS
+        return PlatformFs.PosixMovePath(abs, filesDir + "/" + name);
+        #else
+        // 规范要求先写记录再移动；移动失败必须撤回记录，绝不留下指向不存在文件的回收站条目
+        DateTime now = DateTime.FromUnixSeconds(DateTime.GetCurrentUnixMilliseconds() / 1000L).ToLocalTime();
+        string info = "[Trash Info]\nPath=" + PlatformFs.PercentEncodeUtf8(abs)
+            + "\nDeletionDate=" + now.ToDateString() + "T" + now.ToTimeString() + "\n";
+        string infoPath = infoDir + "/" + name + ".trashinfo";
+        try {
+            File.WriteAllText(infoPath, info);
+        } catch (Exception _ex) {
+            return false;
+        }
+        if (!PlatformFs.PosixMovePath(abs, filesDir + "/" + name)) {
+            PlatformFs.PosixUnlink(infoPath);
+            return false;
+        }
+        return true;
+        #endif
+    }
+
+    public static bool PosixCreateLink(string linkPath, string targetPath, ref string errOut) {
+        string target = PlatformPaths.TrimDir(targetPath);
+        if (target == "" || PlatformFs.PosixGetFileAttrs(target) == -1) {
+            errOut = "目标目录不存在：" + targetPath;
+            return false;
+        }
+        if (PlatformFs.PosixGetFileAttrs(linkPath) != -1) {
+            errOut = "原路径仍然存在，未创建符号链接：" + linkPath;
+            return false;
+        }
+        if (PlatformFs.PosixSymlink(target, linkPath) != 0) {
+            errOut = "创建符号链接失败（目标文件系统可能不支持）：" + linkPath;
+            return false;
+        }
+        return true;
+    }
+
+    public static string PosixGetLinkTarget(string linkPath) {
+        nint st = NativeMemory.Alloc(STAT_SIZE);
+        try {
+            if (!PlatformFs.StatPath(linkPath, false, st)) { return ""; }
+            if ((PlatformFs.StatMode(st) & S_IFMT) != S_IFLNK) { return ""; }
+        } finally {
+            NativeMemory.Free(st);
+        }
+        return PlatformFs.ReadLinkTarget(linkPath);
+    }
+
+    public static bool PosixRemoveLink(string linkPath, ref string errOut) {
+        if (PlatformFs.PosixGetLinkTarget(linkPath) == "") {
+            errOut = "该路径不是符号链接：" + linkPath;
+            return false;
+        }
+        if (PlatformFs.PosixUnlink(linkPath) != 0) {
+            errOut = "删除符号链接失败：" + linkPath;
+            return false;
+        }
+        return true;
+    }
+
+    // 逐字节复制后把权限位与访问 / 修改时间一并带过去。SDK 的 File.Copy 只拷内容；
+    // 在 POSIX 上丢了可执行位或改了修改时间，搬过去的程序、构建缓存会直接失效。
+    // 权限与时间做“尽力而为”：FAT / exFAT 移动盘存不了权限位，但文件内容照样是完整有效的。
+    // C11 的 x 模式要求独占新建，避免检查之后出现的同名文件被截断。
+    [DllImport("crt", EntryPoint = "fopen")]
+    private static extern nint OpenExclusive(string path, string mode);
+    [DllImport("crt", EntryPoint = "fwrite")]
+    private static extern long WriteBlock(nint data, long size, long count, nint file);
+    [DllImport("crt", EntryPoint = "fclose")]
+    private static extern int FinishWrite(nint file);
+
+    public static bool PosixCopyFilePreserve(string src, string dst) {
+        FileStream? input = null;
+        nint outFile = 0;
+        bool dstCreated = false;
+        bool copyOk = false;
+        nint buf = NativeMemory.Alloc(262144);
+        try {
+            input = FileStream.OpenRead(src);
+            if (input == null || input.IsClosed()) { return false; }
+            outFile = PlatformFs.OpenExclusive(dst, "wbx");
+            if (outFile == 0) { return false; }
+            dstCreated = true;
+            long left = File.GetSize64(src);
+            while (left > 0L) {
+                int n = left > 262144L ? 262144 : (int)left;
+                if (input.ReadInto(buf, n) != n || PlatformFs.WriteBlock(buf, 1L, (long)n, outFile) != (long)n) { return false; }
+                left = left - (long)n;
+            }
+            int status = PlatformFs.FinishWrite(outFile);
+            outFile = 0;
+            if (status != 0) { return false; }
+            copyOk = true;
+        } catch (Exception _ex) {
+            return false;
+        } finally {
+            if (outFile != 0) { PlatformFs.FinishWrite(outFile); }
+            if (input != null) { input.Close(); }
+            if (dstCreated && !copyOk) { PlatformFs.PosixUnlink(dst); }
+            NativeMemory.Free(buf);
+        }
+        nint st = NativeMemory.Alloc(STAT_SIZE);
+        nint times = NativeMemory.Alloc(32); // struct timeval[2]：访问时间、修改时间（64 位下两平台布局相同）
+        try {
+            if (!PlatformFs.StatPath(src, true, st)) { return true; }
+            int atimeOff = PlatformFs.StatOffMtime() - 16; // 两平台的 st_atime 都紧挨在 st_mtime 前 16 字节
+            int mode = PlatformFs.StatMode(st) & 0xFFF;
+            Span<long> tv = new Span<long>(times, 4);
+            tv[0] = PlatformFs.StatLong(st, atimeOff);
+            tv[1] = PlatformFs.StatLong(st, atimeOff + 8) / 1000L;
+            tv[2] = PlatformFs.StatLong(st, PlatformFs.StatOffMtime());
+            tv[3] = PlatformFs.StatLong(st, PlatformFs.StatOffMtime() + 8) / 1000L;
+            if (mode != 0) { PlatformFs.PosixChmod(dst, mode); }
+            PlatformFs.PosixUtimes(dst, times);
+        } finally {
+            NativeMemory.Free(st);
+            NativeMemory.Free(times);
+        }
+        return true;
+    }
+
+    // 把源路径的权限位（含 setuid / setgid / sticky）同步到目标路径
+    public static bool PosixCopyPermissions(string src, string dst) {
+        nint st = NativeMemory.Alloc(STAT_SIZE);
+        try {
+            if (!PlatformFs.StatPath(src, true, st)) { return false; }
+            int mode = PlatformFs.StatMode(st) & 0xFFF;
+            return mode == 0 || PlatformFs.PosixChmod(dst, mode) == 0;
+        } finally {
+            NativeMemory.Free(st);
+        }
+    }
+
+    #if MACOS
+    [DllImport("crt", EntryPoint = "renamex_np")]
+    private static extern int RenameExclusive(string src, string dst, int flags);
+    #else
+    [DllImport("crt", EntryPoint = "syscall")]
+    private static extern long RenameExclusive(long nr, long oldfd, string src, long newfd, string dst, long flags);
+    #endif
+
+    public static bool PosixMovePath(string src, string dst) {
+        if (PlatformFs.GetFileAttrs(dst) != -1) { return false; }
+        #if MACOS
+        return PlatformFs.RenameExclusive(src, dst, 4) == 0;
+        #else
+        // Linux x86-64 renameat2(RENAME_NOREPLACE)，与本平台 stat 布局一致。
+        return PlatformFs.RenameExclusive(316L, -100L, src, -100L, dst, 1L) == 0L;
+        #endif
+    }
+
+    // 用 SDK 的跨平台写时间接口实现“按 FILETIME 回拨最后写入时间”（测试与老化边界用）
+    public static bool PosixSetFileLastWriteTicks(string path, long fileTimeTicks) {
+        if (path == null || path == "") { return false; }
+        try {
+            File.SetLastWriteTime(path, PlatformFs.UnixFromFileTime(fileTimeTicks));
+            return true;
+        } catch (Exception _ex) {
+            return false;
+        }
+    }
+
+    private static int ParsePid(string s) {
+        if (s == null || s == "") { return -1; }
+        int v = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { return -1; }
+            v = v * 10 + (c - 48);
+            if (v > 214748364) { return -1; }
+        }
+        return v;
+    }
+
+    // target 是否落在 prefixes 某一项之下（目录含子路径；文件精确匹配）
+    private static bool PathHolds(string target, List<string> prefixes) {
+        if (target == "") { return false; }
+        for (int i = 0; i < prefixes.Count; i = i + 1) {
+            string p = prefixes[i];
+            if (target == p || target.StartsWith(p + "/")) { return true; }
+        }
+        return false;
+    }
+
+    // 占用检测。POSIX 没有 Restart Manager 的等价物：
+    //   Linux 扫 /proc（cwd / 已打开的文件描述符 / 内存映射文件），对当前用户的进程准确；
+    //   macOS 没有 /proc，保守返回空表，由上层用“进程名推断”兜底，不假装检测到了。
+    public static List<LockHolder> PosixFindLockingProcesses(List<string> filePaths) {
+        List<LockHolder> result = new List<LockHolder>();
+        #if LINUX
+        if (filePaths == null || filePaths.Count == 0) { return result; }
+        List<string> prefixes = new List<string>();
+        for (int i = 0; i < filePaths.Count; i = i + 1) {
+            string p = PlatformPaths.TrimDir(PlatformPaths.ToAbsolute(filePaths[i]));
+            if (p != "" && !prefixes.Contains(p)) { prefixes.Add(p); }
+        }
+        int self = PlatformProcess.CurrentPid();
+        // 注意：Directory.GetDirectories 返回裸目录名（GetFiles 才返回完整路径）
+        List<string> procs = Directory.GetDirectories("/proc");
+        for (int i = 0; i < procs.Count; i = i + 1) {
+            int slash = procs[i].LastIndexOf("/");
+            string leaf = slash >= 0 ? procs[i].Substring(slash + 1) : procs[i];
+            int pid = PlatformFs.ParsePid(leaf);
+            if (pid <= 0 || pid == self) { continue; }
+            string procDir = "/proc/" + leaf;
+            bool hit = PlatformFs.PathHolds(PlatformFs.ReadLinkTarget(procDir + "/cwd"), prefixes);
+            if (!hit) {
+                List<string> fds = Directory.GetFiles(procDir + "/fd");
+                for (int f = 0; f < fds.Count && !hit; f = f + 1) {
+                    hit = PlatformFs.PathHolds(PlatformFs.ReadLinkTarget(fds[f]), prefixes);
+                }
+            }
+            if (!hit) {
+                string maps = "";
+                try {
+                    maps = File.ReadAllText(procDir + "/maps");
+                } catch (Exception _ex) {
+                    maps = "";
+                }
+                if (maps != "") {
+                    List<string> lines = maps.Replace("\r", "").Split("\n");
+                    for (int l = 0; l < lines.Count && !hit; l = l + 1) {
+                        int sp = lines[l].LastIndexOf(" /");
+                        if (sp >= 0) { hit = PlatformFs.PathHolds(lines[l].Substring(sp + 1), prefixes); }
+                    }
+                }
+            }
+            if (hit) {
+                LockHolder lh = new LockHolder();
+                lh.pid = pid;
+                try {
+                    lh.appName = File.ReadAllText(procDir + "/comm").Trim();
+                } catch (Exception _ex) {
+                    lh.appName = "";
+                }
+                lh.serviceName = "";
+                result.Add(lh);
+            }
+        }
+        #endif
+        return result;
+    }
+}
+
+#endif
