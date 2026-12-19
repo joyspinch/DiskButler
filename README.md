@@ -4,7 +4,7 @@
 
 - Windows x64 只需 `DiskButler.exe` 一个文件。下载 ZIP 后先解压，打开其中的程序即可。
 - Linux x64 解压后保留 `fonts` 文件夹，`DiskButler.png` 可用作启动器图标。在桌面会话运行 `./DiskButler`。当前包在 Ubuntu 24.04 的 X11 环境验证，需 glibc 2.38 或更新版本、X11 和常规桌面字体。Wayland 桌面遇到显示问题可在启用 XWayland 时尝试 `ZAN_GUI_PLATFORM=x11 ./DiskButler`。
-- macOS Apple 芯片版本解压后为 `DiskButler.app`。当前构建未经签名和公证，尚未在 Mac 上实测。
+- macOS Apple 芯片版本解压后为 `DiskButler.app`。核心文件系统、回收站、符号链接、原生 `libproc` 进程枚举及安全/优化测试套件已在 Apple Silicon macOS 上实测通过；发布包当前未经签名与公证。
 
 ## 从哪里开始
 
@@ -80,6 +80,12 @@ wsl.exe -d Ubuntu -e bash tools/link-linux.sh $rt
 & $zanc src @common @html --target macos-arm64 -o build/local/DiskButler-macos-arm64
 & $zanc tests/SafetyTests.zan src/Engine src/Models src/Platform @common @win --target win-x64 -o build/local/SafetyTests.exe
 & ./build/local/SafetyTests.exe
+```
+
+在 macOS 或 Linux 本机可直接运行一键构建与测试脚本（编译主程序并运行 `SafetyTests`、`OptimizeTests`、`PlatformTests`）：
+
+```bash
+bash tools/build-posix.sh all   # 编译主程序并运行全部测试（支持 app / test / all）
 ```
 
 Linux 桌面构建使用 WSL Ubuntu 的 `g++` 和同版本 SDK 的运行时对象。静态产物仅用于准备运行时，无法在本次环境中动态加载 X11。最终程序在 `build/local/linux-x64/`。随包字体为 Noto Sans SC 的常规字重版本，按 SIL OFL 1.1 分发，详见 `packaging/linux/fonts/OFL.txt`。

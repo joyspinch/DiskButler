@@ -389,6 +389,7 @@ partial class DiskButler {
         cacheBadgeText = "8 核并行扫描中...";
         scanSummaryText = "8 核并行极速扫描中：" + root + " ...";
         globalStatus = "并行扫描中：" + root;
+        bool canCache = DiskButler.IsCacheableVolumeRoot(root);
         App app = this.GetApp();
         app.RequestRedraw();
 
@@ -407,7 +408,7 @@ partial class DiskButler {
                 });
             });
             long elapsed = DateTime.GetCurrentUnixMilliseconds() - t0;
-            if (!tok.IsCancellationRequested && tree != null && DiskButler.IsCacheableVolumeRoot(root)) {
+            if (!tok.IsCancellationRequested && tree != null && canCache) {
                 DiskScanner.SaveCache(root, tree);
             }
             app.Post(() => {
