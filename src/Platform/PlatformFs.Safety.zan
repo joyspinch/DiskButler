@@ -101,13 +101,14 @@ public partial class PlatformFs {
     // 固定内存逐块比对，空文件、短读和校验时长度变化单独处理。
     public static bool SameContent(string src, string dst, long size) {
         if (size < 0L || !PlatformFs.IsPlainFile(src) || !PlatformFs.IsPlainFile(dst)) { return false; }
-        FileStream a = null;
-        FileStream b = null;
+        FileStream? a = null;
+        FileStream? b = null;
         nint buf = NativeMemory.Alloc(524288);
         try {
             if (File.GetSize64(src) != size || File.GetSize64(dst) != size) { return false; }
             a = FileStream.OpenRead(src);
             b = FileStream.OpenRead(dst);
+            if (a == null || b == null) { return false; }
             long left = size;
             while (left > 0L) {
                 int n = left > 262144L ? 262144 : (int)left;

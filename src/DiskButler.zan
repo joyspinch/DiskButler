@@ -277,9 +277,9 @@ partial class DiskButler : Form {
     List<object> breadcrumbs = new List<object>();
     bool suppressDriveSelect = false;
 
-    ScanNode rootNode;
-    ScanNode currentViewNode;
-    ScanNode selectedDetailNode;
+    ScanNode? rootNode;
+    ScanNode? currentViewNode;
+    ScanNode? selectedDetailNode;
     List<ScanNode> navStack = new List<ScanNode>();
     CancellationTokenSource scanCts;
     bool scanBusy = false;
@@ -359,7 +359,7 @@ partial class DiskButler : Form {
     DataGrid<CandidateRowVm> candidatesGrid;
     DataGrid<LedgerRowVm> ledgerGrid;
     List<MigrationCandidate> cachedCandidates = new List<MigrationCandidate>();
-    CancellationTokenSource migCts;
+    CancellationTokenSource? migCts;
     CancellationTokenSource migMeasureCts;
     bool migBusy = false;
     bool migMeasuring = false;
@@ -432,9 +432,10 @@ partial class DiskButler : Form {
         if (app == null || app.SkinName() == activeSkinName) { return; }
         activeSkinName = app.SkinName();
         SaveUiPrefs();
-        if (currentViewNode != null) {
+        ScanNode? view = currentViewNode;
+        if (view != null) {
             UpdateOverviewBreakdown(selectedTargetPath, rootNode);
-            ShowTreeNode(currentViewNode);
+            ShowTreeNode(view);
         } else {
             DiskUsage u = PlatformFs.VolumeUsage(selectedTargetPath);
             if (u.totalBytes > 0) {
@@ -942,11 +943,13 @@ partial class DiskButler : Form {
         if (ok) {
             teachCardOpen = false;
             SetVisible("TeachCard", false);
-            if (rootNode != null) {
-                KnowledgeBase.ReclassifyTree(rootNode);
-                UpdateOverviewBreakdown(selectedTargetPath, rootNode);
-                if (currentViewNode != null) {
-                    ShowTreeNode(currentViewNode);
+            ScanNode? root = rootNode;
+            if (root != null) {
+                KnowledgeBase.ReclassifyTree(root);
+                UpdateOverviewBreakdown(selectedTargetPath, root);
+                ScanNode? view = currentViewNode;
+                if (view != null) {
+                    ShowTreeNode(view);
                 }
             }
             globalStatus = "已教会软件识别「" + teachNeedle + "」，树图与解读已即时更新！";

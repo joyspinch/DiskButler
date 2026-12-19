@@ -64,7 +64,7 @@ partial class DiskButler {
         c.InlineStyle("background: " + colorHex + "; flex-grow: " + Convert.ToString(weight) + "; flex-basis: 0; min-width: 0; height: 10px; border-radius: 3px;");
     }
 
-    void UpdateOverviewBreakdown(string targetPath, ScanNode tree) {
+    void UpdateOverviewBreakdown(string targetPath, ScanNode? tree) {
         string drv = PlatformFs.VolumeRootOf(targetPath);
         DiskUsage u = PlatformFs.VolumeUsage(drv);
         long total = u.totalBytes > 0L ? u.totalBytes : (tree != null ? tree.size : 0L);
@@ -321,17 +321,18 @@ partial class DiskButler {
         App app = this.GetApp();
         string drv = targetPath;
         Thread.Start(() => {
-            CachedScanResult cached = DiskScanner.LoadCacheWithMeta(drv);
+            CachedScanResult? cached = DiskScanner.LoadCacheWithMeta(drv);
             long nowSec = DateTime.GetCurrentUnixMilliseconds() / 1000L;
             app.Post(() => {
                 if (selectedTargetPath.ToUpper() != drv.ToUpper()) { return; }
-                if (cached != null && cached.root != null) {
-                    rootNode = cached.root;
+                ScanNode? loadedRoot = cached != null ? cached.root : null;
+                if (cached != null && loadedRoot != null) {
+                    rootNode = loadedRoot;
                     navStack.Clear();
-                    UpdateOverviewBreakdown(drv, cached.root);
-                    ShowTreeNode(cached.root);
+                    UpdateOverviewBreakdown(drv, loadedRoot);
+                    ShowTreeNode(loadedRoot);
                     cacheBadgeText = DiskScanner.FormatRelativeTime(cached.savedAtSec, nowSec);
-                    scanSummaryText = "已秒开本地缓存 · 总计 " + DiskScanner.FormatBytes(cached.root.size) + "，单击色块看解读，双击层层深入";
+                    scanSummaryText = "已秒开本地缓存 · 总计 " + DiskScanner.FormatBytes(loadedRoot.size) + "，单击色块看解读，双击层层深入";
                     globalStatus = "已加载 " + drv + " 上次扫描结果";
                 } else {
                     cacheBadgeText = "暂无缓存 · 请扫描";
@@ -341,7 +342,7 @@ partial class DiskButler {
         });
     }
 
-    ScanNode FindHitChild(string hitName) {
+    ScanNode? FindHitChild(string hitName) {
         if (currentViewNode == null || hitName == null || hitName == "") { return null; }
         for (int i = 0; i < currentViewNode.children.Count; i = i + 1) {
             ScanNode ch = currentViewNode.children[i];
@@ -360,7 +361,7 @@ partial class DiskButler {
         host.View.OnClick((ChartInteractionEvent ev) => {
             DiskButler w = self.Target;
             if (w == null || ev == null || !ev.dataHit || w.currentViewNode == null) { return; }
-            ScanNode ch = w.FindHitChild(ev.dataName);
+            ScanNode? ch = w.FindHitChild(ev.dataName);
             if (ch == null) { return; }
             w.SelectDetailNode(ch);
             w.GetApp().RequestRedraw();
@@ -368,7 +369,7 @@ partial class DiskButler {
         host.View.OnDoubleClick((ChartInteractionEvent ev) => {
             DiskButler w = self.Target;
             if (w == null || ev == null || !ev.dataHit || w.currentViewNode == null) { return; }
-            ScanNode ch = w.FindHitChild(ev.dataName);
+            ScanNode? ch = w.FindHitChild(ev.dataName);
             if (ch == null) { return; }
             w.SelectDetailNode(ch);
             if (ch.isDir) {
@@ -585,24 +586,27 @@ partial class DiskButler {
     }
 
     void OnDrillSelected() {
-        if (selectedDetailNode == null || !selectedDetailNode.isDir || selectedDetailNode == currentViewNode) {
+        ScanNode? sel = selectedDetailNode;
+        ScanNode? cur = currentViewNode;
+        if (sel == null || cur == null || !sel.isDir || sel == cur) {
             return;
         }
-        if (selectedDetailNode.children.Count > 0) {
-            navStack.Add(currentViewNode);
-            ShowTreeNode(selectedDetailNode);
+        if (sel.children.Count > 0) {
+            navStack.Add(cur);
+            ShowTreeNode(sel);
             this.GetApp().RequestRedraw();
             return;
         }
-        string subPath = selectedDetailNode.path;
+        string subPath = sel.path;
         App app = this.GetApp();
         globalStatus = "正在并行下钻扫描：" + subPath;
         app.RequestRedraw();
         Thread.Start(() => {
             ScanNode sub = DiskScanner.Scan(subPath, 2, null, null);
             app.Post(() => {
+                ScanNode? latestView = currentViewNode;
                 if (sub != null) {
-                    navStack.Add(currentViewNode);
+                    if (latestView != null) { navStack.Add(latestView); }
                     ShowTreeNode(sub);
                 }
                 globalStatus = "下钻完成";

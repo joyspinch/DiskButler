@@ -337,7 +337,7 @@ public partial class PlatformFs {
     }
 
     // 子树累加：显式目录栈、不跟随符号链接、不跨越挂载点，支持按修改时间截止与即时取消
-    private static void PosixMeasureSubtree(string rootDir, long cutoffTicks, CancellationToken token, long[] outBytesFiles) {
+    private static void PosixMeasureSubtree(string rootDir, long cutoffTicks, CancellationToken? token, long[] outBytesFiles) {
         if (rootDir == null || rootDir.Length == 0) { return; }
         int nameOff = PlatformFs.DirentNameOff();
         nint st = NativeMemory.Alloc(STAT_SIZE);
@@ -363,7 +363,7 @@ public partial class PlatformFs {
                         if (PlatformFs.IsDotEntry(ent, nameOff)) { continue; }
                         if (!PlatformFs.StatAt(fd, ent + nameOff, false, st)) { continue; }
                         int type = PlatformFs.StatMode(st) & S_IFMT;
-                        string name = null;
+                        string name = "";
                         if (type == S_IFDIR) {
                             name = PlatformFs.DirentName(ent, nameOff);
                             // 同设备号的目录占绝大多数，先比设备号再决定要不要拼路径
@@ -408,7 +408,7 @@ public partial class PlatformFs {
     public static long PosixCollectLargeFiles(
         string rootDir,
         long minBytes,
-        CancellationToken token,
+        CancellationToken? token,
         List<string> skipPrefixes,
         List<string> hitPaths,
         List<string> hitNames,
@@ -547,9 +547,9 @@ public partial class PlatformFs {
     }
 
     // 找出包含 path 的挂载点（最长前缀）
-    public static MountEntry FindMount(string path) {
+    public static MountEntry? FindMount(string path) {
         List<MountEntry> mounts = PlatformFs.PosixMounts();
-        MountEntry best = null;
+        MountEntry? best = null;
         for (int i = 0; i < mounts.Count; i = i + 1) {
             string mp = mounts[i].mountPoint;
             bool under = mp == "/" ? path.StartsWith("/") : (path == mp || path.StartsWith(mp + "/"));
@@ -591,7 +591,7 @@ public partial class PlatformFs {
         }
         return !Directory.IsSymlink(r) && !PlatformFs.MacIsExternalVolume(r);
         #else
-        MountEntry m = PlatformFs.FindMount(r);
+        MountEntry? m = PlatformFs.FindMount(r);
         if (m == null || !PlatformFs.IsRealDiskFs(m.fsType)) { return false; }
         if (m.mountPoint != "/" && PlatformFs.SameDevice(m.mountPoint, "/")) { return false; }
         if (m.mountPoint.StartsWith("/usr/") || m.mountPoint.StartsWith("/etc/") || m.mountPoint.StartsWith("/boot/")) { return false; }
@@ -670,7 +670,7 @@ public partial class PlatformFs {
     public static string PosixGetFileSystemName(string root) {
         string r = PlatformFs.PosixNormalizeVolumeRoot(root);
         if (r == "") { return ""; }
-        MountEntry m = PlatformFs.FindMount(r);
+        MountEntry? m = PlatformFs.FindMount(r);
         return m == null ? "" : m.fsType;
     }
 
@@ -751,7 +751,7 @@ public partial class PlatformFs {
             dirs.Add(PlatformFs.TrashFiles(homeTrash));
         }
         if (target != "" && target != home && !PlatformFs.SameDevice(target, home)) {
-            MountEntry m = PlatformFs.FindMount(target);
+            MountEntry? m = PlatformFs.FindMount(target);
             if (m != null) { dirs.Add(PlatformFs.TrashFiles(PlatformFs.VolumeTrashDir(m))); }
         }
         return dirs;
@@ -760,7 +760,7 @@ public partial class PlatformFs {
     private static string TrashDirFor(string absPath) {
         string home = PlatformPaths.HomeDir();
         if (PlatformFs.SameDevice(absPath, home)) { return PlatformFs.HomeTrashDir(); }
-        MountEntry m = PlatformFs.FindMount(absPath);
+        MountEntry? m = PlatformFs.FindMount(absPath);
         if (m == null) { return ""; }
         return PlatformFs.VolumeTrashDir(m);
     }
@@ -923,13 +923,13 @@ public partial class PlatformFs {
     private static extern int FinishWrite(nint file);
 
     public static bool PosixCopyFilePreserve(string src, string dst) {
-        FileStream input = null;
+        FileStream? input = null;
         nint outFile = 0;
         nint buf = NativeMemory.Alloc(262144);
         try {
             input = FileStream.OpenRead(src);
             outFile = PlatformFs.OpenExclusive(dst, "wbx");
-            if (outFile == 0) { return false; }
+            if (input == null || outFile == 0) { return false; }
             long left = File.GetSize64(src);
             while (left > 0L) {
                 int n = left > 262144L ? 262144 : (int)left;

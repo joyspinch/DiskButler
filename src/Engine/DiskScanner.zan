@@ -44,7 +44,7 @@ public class DiskScanner {
     // 1. 先轻量展开前两层目录形成均衡任务列表（避免单个大目录如 C:\Users 或 C:\Windows 独占单核）；
     // 2. 启动 8 线程工作窃取池并发扫描各子树，到达 maxDepth 后直走 PlatformFs.FastMeasureSubtree 零分配累加；
     // 3. 按时间节流（>=150ms）回调进度，不轰炸 UI 线程。
-    public static ScanNode Scan(string rootPath, int maxDepth, CancellationToken token, Action<ScanProgress> onProgress) {
+    public static ScanNode Scan(string rootPath, int maxDepth, CancellationToken? token, Action<ScanProgress>? onProgress) {
         string clean = PlatformPaths.Native(rootPath);
         if (clean.EndsWith(PlatformPaths.Separator()) && !PlatformPaths.IsRoot(clean)) {
             clean = clean.Substring(0, clean.Length - PlatformPaths.Separator().Length);
@@ -79,9 +79,9 @@ public class DiskScanner {
     private static ScanNode ScanParallelRoot(
         string rootDir,
         int maxDepth,
-        CancellationToken token,
+        CancellationToken? token,
         ScanProgressReporter reporter,
-        Action<ScanProgress> onProgress) {
+        Action<ScanProgress>? onProgress) {
         ScanNode root = new ScanNode();
         root.path = rootDir;
         root.name = DiskScanner.BaseName(rootDir);
@@ -157,7 +157,7 @@ public class DiskScanner {
                     fn.isDir = false;
                     fn.size = sz;
                     fn.fileCount = 1;
-                    KnowledgeHit fhit = KnowledgeBase.Classify(cpath);
+                    KnowledgeHit? fhit = KnowledgeBase.Classify(cpath);
                     if (fhit != null) {
                         fn.category = fhit.category;
                         fn.safety = fhit.safety;
@@ -235,7 +235,7 @@ public class DiskScanner {
                             fn.isDir = false;
                             fn.size = ssz;
                             fn.fileCount = 1;
-                            KnowledgeHit fhit = KnowledgeBase.Classify(sp);
+                            KnowledgeHit? fhit = KnowledgeBase.Classify(sp);
                             if (fhit != null) {
                                 fn.category = fhit.category;
                                 fn.safety = fhit.safety;
@@ -265,9 +265,9 @@ public class DiskScanner {
             for (int w = 0; w < workers; w = w + 1) {
                 Thread.Start(() => {
                     while (true) {
-                        ScanNode target = null;
+                        ScanNode? target = null;
                         int dep = 0;
-                        if (!pool.TryNext(out target, out dep)) { break; }
+                        if (!pool.TryNext(out target, out dep) || target == null) { break; }
                         if (token != null && token.IsCancellationRequested) { break; }
                         DiskScanner.PopulateSubtree(target, dep, maxDepth, token, reporter, onProgress);
                     }
@@ -313,9 +313,9 @@ public class DiskScanner {
         ScanNode node,
         int depth,
         int maxDepth,
-        CancellationToken token,
+        CancellationToken? token,
         ScanProgressReporter reporter,
-        Action<ScanProgress> onProgress) {
+        Action<ScanProgress>? onProgress) {
         if (token != null && token.IsCancellationRequested) { return; }
 
         // 到达最大展开深度：直接调用零分配高速 PlatformFs.FastMeasureSubtree！
@@ -325,7 +325,7 @@ public class DiskScanner {
             node.size = bf[0];
             node.fileCount = (int)(bf[1] > 2000000000L ? 2000000000L : bf[1]);
             node.hasChildren = bf[1] > 0L;
-            KnowledgeHit kh = KnowledgeBase.Classify(node.path);
+            KnowledgeHit? kh = KnowledgeBase.Classify(node.path);
             if (kh != null) {
                 node.category = kh.category;
                 node.safety = kh.safety;
@@ -397,7 +397,7 @@ public class DiskScanner {
                     fn.isDir = false;
                     fn.size = sz;
                     fn.fileCount = 1;
-                    KnowledgeHit fhit = KnowledgeBase.Classify(childPath);
+                    KnowledgeHit? fhit = KnowledgeBase.Classify(childPath);
                     if (fhit != null) {
                         fn.category = fhit.category;
                         fn.safety = fhit.safety;
@@ -425,10 +425,10 @@ public class DiskScanner {
         long docBytes,
         long archiveBytes,
         long cacheBytes) {
-        KnowledgeHit hit = KnowledgeBase.Classify(node.path);
-        if (hit == null) {
-            hit = KnowledgeBase.ClassifyByProfile(node.size, mediaBytes, docBytes, archiveBytes, cacheBytes);
-        }
+        KnowledgeHit? classified = KnowledgeBase.Classify(node.path);
+        KnowledgeHit hit = classified != null
+            ? classified
+            : KnowledgeBase.ClassifyByProfile(node.size, mediaBytes, docBytes, archiveBytes, cacheBytes);
         node.category = hit.category;
         node.safety = hit.safety;
         node.friendlyName = hit.friendlyName;
@@ -558,7 +558,7 @@ public class DiskScanner {
         File.WriteAllText(DiskScanner.CacheFilePath(driveName), doc.ToJson());
     }
 
-    public static CachedScanResult LoadCacheWithMeta(string driveName) {
+    public static CachedScanResult? LoadCacheWithMeta(string driveName) {
         string path = DiskScanner.CacheFilePath(driveName);
         if (!File.Exists(path)) { return null; }
         string txt = File.ReadAllText(path);
@@ -575,8 +575,8 @@ public class DiskScanner {
         return res;
     }
 
-    public static ScanNode LoadCache(string driveName) {
-        CachedScanResult res = DiskScanner.LoadCacheWithMeta(driveName);
+    public static ScanNode? LoadCache(string driveName) {
+        CachedScanResult? res = DiskScanner.LoadCacheWithMeta(driveName);
         return res != null ? res.root : null;
     }
 
@@ -658,8 +658,8 @@ sealed class ScanProgressReporter {
         this.lastReportMs = DateTime.GetCurrentUnixMilliseconds();
     }
 
-    public void ReportThrottled(string path, long addBytes, long addFiles, Action<ScanProgress> onProgress) {
-        ScanProgress snap = null;
+    public void ReportThrottled(string path, long addBytes, long addFiles, Action<ScanProgress>? onProgress) {
+        ScanProgress? snap = null;
         lock (this.sync) {
             this.prog.bytesScanned = this.prog.bytesScanned + addBytes;
             this.prog.filesScanned = this.prog.filesScanned + addFiles;
@@ -680,14 +680,14 @@ sealed class ScanProgressReporter {
         if (snap != null && onProgress != null) { onProgress(snap); }
     }
 
-    public void Finish(Action<ScanProgress> onProgress) {
-        ScanProgress snap = null;
+    public void Finish(Action<ScanProgress>? onProgress) {
+        ScanProgress? snap = null;
         lock (this.sync) {
             this.prog.done = true;
             this.prog.phase = "done";
             snap = this.prog;
         }
-        if (onProgress != null) { onProgress(snap); }
+        if (onProgress != null && snap != null) { onProgress(snap); }
     }
 }
 
@@ -707,7 +707,7 @@ sealed class ScanWorkPool {
         this.activeWorkers = workers;
     }
 
-    public bool TryNext(out ScanNode target, out int depth) {
+    public bool TryNext(out ScanNode? target, out int depth) {
         lock (this.sync) {
             if (this.nextIdx >= this.targets.Count) {
                 target = null;

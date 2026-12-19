@@ -57,7 +57,7 @@ COMMON_FLAGS=(
     --auto-stdlib
     --pkg-dir "$PKG_DIR"
     --embed "rules/knowledge.json=rules/knowledge.json"
-    --no-strict-null
+    --strict-null
     --strict-sendable
     "$OPT_LEVEL"
 )

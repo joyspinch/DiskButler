@@ -361,8 +361,9 @@ partial class DiskButler {
         writeBusy = true;
         migBusy = true;
         SetVisible("MigCancelBtn", true);
-        migCts = new CancellationTokenSource();
-        CancellationToken tok = migCts.Token;
+        CancellationTokenSource cts = new CancellationTokenSource();
+        migCts = cts;
+        CancellationToken tok = cts.Token;
         string id = migTargetId;
         string name = migTargetName;
         string src = migSrcPath;

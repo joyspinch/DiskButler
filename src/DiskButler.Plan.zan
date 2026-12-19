@@ -6,7 +6,7 @@ using DiskButler.Engine;
 using DiskButler.Platform;
 
 partial class DiskButler {
-    CachePlan cachePlan;
+    CachePlan? cachePlan;
     bool planScanning = false;
     int planGroup = 0;
     int openSource = -1;
@@ -119,7 +119,8 @@ partial class DiskButler {
     }
 
     void RenderPlan() {
-        if (!planScanning && cachePlan == null) { return; }
+        CachePlan? plan = cachePlan;
+        if (!planScanning && plan == null) { return; }
         int n = CachePlan.SourceCount();
         int browsers = CachePlan.BrowserCount();
         int count = 0;
@@ -140,9 +141,9 @@ partial class DiskButler {
                 files = files + scanFiles[i];
                 size = size + scanBytes[i];
                 skipped = skipped + scanSkips[i];
-                if (!planScanning) {
-                    chosen = chosen + cachePlan.SelectedCount(i);
-                    checkedSize = checkedSize + cachePlan.SelectedBytes(i);
+                if (!planScanning && plan != null) {
+                    chosen = chosen + plan.SelectedCount(i);
+                    checkedSize = checkedSize + plan.SelectedBytes(i);
                 }
             }
             count = count + files;
@@ -163,7 +164,7 @@ partial class DiskButler {
             bool show = i < n && (planGroup == 0 ? i < browsers : i >= browsers) && (openSource == -1 || openSource == i);
             SetVisible("SourceRow" + key, show);
             if (!show) { continue; }
-            int chosen = planScanning ? 0 : cachePlan.SelectedCount(i);
+            int chosen = (!planScanning && plan != null) ? plan.SelectedCount(i) : 0;
             MarkPick("SourcePick" + key, chosen, scanFiles[i]);
             PlanText("SourceName" + key, CachePlan.SourceName(i));
             string state = scanFiles[i] == 0 ? "没有符合条件的缓存" : ("已选 " + Convert.ToString(chosen) + " / " + Convert.ToString(scanFiles[i]) + " 个文件");
@@ -171,7 +172,7 @@ partial class DiskButler {
             if (scanSkips[i] > 0) { state = state + " · 部分已跳过"; }
             PlanText("SourceState" + key, state);
             string amounts = DiskScanner.FormatBytes(scanBytes[i]);
-            if (!planScanning) { amounts = DiskScanner.FormatBytes(cachePlan.SelectedBytes(i)) + " / " + amounts; }
+            if (!planScanning && plan != null) { amounts = DiskScanner.FormatBytes(plan.SelectedBytes(i)) + " / " + amounts; }
             PlanText("SourceBytes" + key, amounts);
             SetVisible("SourceOpen" + key, !planScanning && scanFiles[i] > 0);
             PlanText("SourceOpen" + key, openSource == i ? "收起  −" : "展开  +");

@@ -132,7 +132,7 @@ public partial class MigrationEngine {
         return MigrationEngine.MeasureDirSize(dirPath, null);
     }
 
-    public static long MeasureDirSize(string dirPath, CancellationToken token) {
+    public static long MeasureDirSize(string dirPath, CancellationToken? token) {
         if (!Directory.Exists(dirPath)) { return 0L; }
         int da = PlatformFs.GetFileAttrs(dirPath);
         if (da != -1 && (da & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) { return 0L; }
@@ -144,8 +144,8 @@ public partial class MigrationEngine {
     // 4 线程并行统计推荐迁移目标体积，逐项回调给 UI
     public static void MeasureCandidatesParallel(
         List<MigrationCandidate> cands,
-        CancellationToken token,
-        Action<int, long> onSized) {
+        CancellationToken? token,
+        Action<int, long>? onSized) {
         int total = cands.Count;
         if (total == 0) { return; }
         int workers = total < 4 ? total : 4;
@@ -669,8 +669,8 @@ public partial class MigrationEngine {
         string targetPath,
         string strategy,
         string envKey,
-        CancellationToken token,
-        Action<int, string> onProgress) {
+        CancellationToken? token,
+        Action<int, string>? onProgress) {
         return MigrationEngine.ExecuteMigrationWithHint(id, displayName, sourcePath, targetPath, strategy, envKey, "", token, onProgress);
     }
 
@@ -682,8 +682,8 @@ public partial class MigrationEngine {
         string strategy,
         string envKey,
         string processHint,
-        CancellationToken token,
-        Action<int, string> onProgress) {
+        CancellationToken? token,
+        Action<int, string>? onProgress) {
         MigrationReport rep = new MigrationReport();
         MigrationPlan plan = MigrationEngine.Preflight(sourcePath, targetPath, strategy, processHint);
         if (!plan.ok) {

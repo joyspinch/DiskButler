@@ -102,9 +102,9 @@ partial class DiskButler {
             globalStatus = "请等当前任务完成后再优化。";
             this.GetApp().RequestRedraw(); return;
         }
-        CachePlan approved = cachePlan;
+        CachePlan? approved = cachePlan;
         cachePlan = null;
-        SendBox<CachePlan> approvedBox = new SendBox<CachePlan>(approved);
+        SendBox<CachePlan?> approvedBox = new SendBox<CachePlan?>(approved);
         smashPercent = 0;
         crushDemo = demo;
         crushStopLabel = demo ? "停止试玩" : "停止优化";
@@ -131,8 +131,9 @@ partial class DiskButler {
                 }
             }
             CleanupReport result = new CleanupReport();
-            if (!demo && !token.IsCancellationRequested) {
-                result = approvedBox.Unwrap().Apply(token, (CacheProgress p) => {
+            CachePlan? runPlan = approvedBox.Unwrap();
+            if (!demo && !token.IsCancellationRequested && runPlan != null) {
+                result = runPlan.Apply(token, (CacheProgress p) => {
                     app.Post(() => {
                         if (crushBusy && !token.IsCancellationRequested && smashCount > 0) {
                             smashPercent = (int)((long)p.files * 100L / (long)smashCount);

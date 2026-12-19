@@ -15,7 +15,7 @@ public partial class MigrationEngine {
     public static MigrationReport RollbackMigration(string recordId) {
         MigrationReport rep = new MigrationReport();
         List<MigrationRecord> records = MigrationEngine.LoadAndCheckLedger();
-        MigrationRecord target = null;
+        MigrationRecord? target = null;
         for (int i = 0; i < records.Count; i = i + 1) {
             if (records[i].id == recordId) { target = records[i]; break; }
         }
@@ -220,7 +220,7 @@ public partial class MigrationEngine {
     }
 
     // 只移除已在另一端逐字节核对过的文件。新增、变动、不可读的文件一律保留。
-    private static bool CheckTree(string src, string dst, bool retire, CancellationToken token) {
+    private static bool CheckTree(string src, string dst, bool retire, CancellationToken? token) {
         if (!PlatformFs.PlainPath(src) || !PlatformFs.PlainPath(dst) || !Directory.Exists(dst)) { return false; }
         List<string> names = new List<string>();
         List<long> sizes = new List<long>();

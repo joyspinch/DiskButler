@@ -106,7 +106,7 @@ public class CategoryBreakdown {
 
 // 带缓存时间戳的扫描结果
 public class CachedScanResult {
-    public ScanNode root;
+    public ScanNode? root;
     public long savedAtSec;
 
     public CachedScanResult() {

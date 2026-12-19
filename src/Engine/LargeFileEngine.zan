@@ -172,8 +172,8 @@ public class LargeFileEngine {
     public static List<LargeFileItem> ScanLargeFiles(
         string rootPath,
         long minBytes,
-        CancellationToken token,
-        Action<int, long> onProgress) {
+        CancellationToken? token,
+        Action<int, long>? onProgress) {
         List<LargeFileItem> results = new List<LargeFileItem>();
         if (rootPath == null || rootPath == "") { return results; }
         string clean = PlatformPaths.Native(rootPath);
@@ -286,7 +286,7 @@ public class LargeFileEngine {
     }
 
     private static long ScanSubtreeForLarge(
-        string rootDir, long minBytes, long nowTicks, CancellationToken token,
+        string rootDir, long minBytes, long nowTicks, CancellationToken? token,
         nint findData, List<LargeFileItem> outHits) {
         long scannedFiles = 0L;
         #if WINDOWS
@@ -556,7 +556,7 @@ sealed class LargeFileWorkPool {
         }
     }
 
-    public void ReportBatch(long scanned, int localHitCount, Action<int, long> onProgress) {
+    public void ReportBatch(long scanned, int localHitCount, Action<int, long>? onProgress) {
         int hitCnt = 0;
         long totalScanned = 0L;
         bool shouldFire = false;

@@ -144,7 +144,7 @@ public class KnowledgeBase {
     public static void ReclassifyTree(ScanNode node) {
         if (node == null) { return; }
         if (node.path != null && !node.path.EndsWith("::__others__")) {
-            KnowledgeHit hit = KnowledgeBase.Classify(node.path);
+            KnowledgeHit? hit = KnowledgeBase.Classify(node.path);
             if (hit != null) {
                 node.category = hit.category;
                 node.safety = hit.safety;
@@ -221,7 +221,7 @@ public class KnowledgeBase {
     }
 
     // 路径分类（首个命中的规则生效：具体路径排在笼统路径之前；未命中返回 null 由上层决定是否做内容画像兜底）
-    public static KnowledgeHit Classify(string path) {
+    public static KnowledgeHit? Classify(string path) {
         KnowledgeBase.EnsureLoaded();
         if (path == null || path.Length == 0) { return new KnowledgeHit(); }
         string lower = path.Replace("\\", "/").ToLower();

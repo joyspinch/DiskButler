@@ -492,7 +492,7 @@ public partial class CleanupEngine {
         string dirPath,
         long cutoffTicks,
         string prefixFilter,
-        CancellationToken token,
+        CancellationToken? token,
         long[] outBf) {
         outBf[0] = 0L;
         outBf[1] = 0L;
@@ -523,15 +523,15 @@ public partial class CleanupEngine {
         return CleanupEngine.ScanCandidatesStreaming(null, null);
     }
 
-    public static List<CleanupItem> ScanCandidatesStreaming(CancellationToken token, Action<CleanupItem> onItem) {
+    public static List<CleanupItem> ScanCandidatesStreaming(CancellationToken? token, Action<CleanupItem>? onItem) {
         return CleanupEngine.ScanWithProgress(token, onItem, null);
     }
 
-    public static List<CleanupItem> ScanWithProgress(CancellationToken token, Action<CleanupItem> onItem, Action<int, int, string> progress) {
+    public static List<CleanupItem> ScanWithProgress(CancellationToken? token, Action<CleanupItem>? onItem, Action<int, int, string>? progress) {
         List<CleanupRuleDef> defs = CleanupEngine.BuildWhitelist();
         int total = defs.Count;
         List<List<CleanupItem>> buckets = new List<List<CleanupItem>>();
-        for (int i = 0; i < total; i = i + 1) { buckets.Add(null); }
+        for (int i = 0; i < total; i = i + 1) { buckets.Add(new List<CleanupItem>()); }
 
         long nowTicks = PlatformFs.CurrentFileTimeTicks();
         bool isAdmin = Privileges.IsAdmin();
@@ -649,10 +649,10 @@ public partial class CleanupEngine {
         CleanupRuleDef d,
         long nowTicks,
         bool isAdmin,
-        CancellationToken token,
+        CancellationToken? token,
         long[] bf,
         List<CleanupItem> outItems,
-        Action<CleanupItem> onItem) {
+        Action<CleanupItem>? onItem) {
         long cutoff = d.minAgeDays > 0
             ? nowTicks - (long)d.minAgeDays * CleanupEngine.ONE_DAY_FILETIME_TICKS
             : 0L;
@@ -856,7 +856,7 @@ public partial class CleanupEngine {
                 continue;
             }
 
-            CleanupRuleDef matched = null;
+            CleanupRuleDef? matched = null;
             for (int d = 0; d < defs.Count; d = d + 1) {
                 if (defs[d].id == id) { matched = defs[d]; break; }
             }

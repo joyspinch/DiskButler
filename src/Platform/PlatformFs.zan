@@ -152,7 +152,7 @@ public partial class PlatformFs {
         #if WINDOWS
         return false;
         #else
-        MountEntry m = PlatformFs.FindMount(path);
+        MountEntry? m = PlatformFs.FindMount(path);
         return m != null && m.mountPoint == path;
         #endif
     }
@@ -164,7 +164,7 @@ public partial class PlatformFs {
         #else
         string abs = PlatformPaths.ToAbsolute(path);
         if (abs == "") { return ""; }
-        MountEntry m = PlatformFs.FindMount(abs);
+        MountEntry? m = PlatformFs.FindMount(abs);
         return m == null ? "/" : m.mountPoint;
         #endif
     }
@@ -370,7 +370,7 @@ public partial class PlatformFs {
     public static void FastMeasureSubtree(
         string rootDir,
         long cutoffTicks,
-        CancellationToken token,
+        CancellationToken? token,
         long[] outBytesFiles) {
         outBytesFiles[0] = 0L;
         outBytesFiles[1] = 0L;
@@ -458,7 +458,7 @@ public partial class PlatformFs {
         string rootDir,
         long cutoffTicks,
         int maxWorkers,
-        CancellationToken token,
+        CancellationToken? token,
         long[] outBytesFiles) {
         outBytesFiles[0] = 0L;
         outBytesFiles[1] = 0L;

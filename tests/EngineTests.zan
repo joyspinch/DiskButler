@@ -23,7 +23,7 @@ class EngineTests {
     static void Main() {
         // 1. KnowledgeBase JSON 加载与分类
         EngineTests.Assert(KnowledgeBase.RuleCount() >= 40, "KnowledgeBase loaded >= 40 rules (" + Convert.ToString(KnowledgeBase.RuleCount()) + ")");
-        KnowledgeHit wx = KnowledgeBase.Classify("C:\\Users\\Demo\\Documents\\WeChat Files\\wxid_1");
+        KnowledgeHit? wx = KnowledgeBase.Classify("C:\\Users\\Demo\\Documents\\WeChat Files\\wxid_1");
         EngineTests.Assert(wx != null && wx.category == NodeCategory.Personal && wx.safety == SafetyLevel.Keep, "KnowledgeBase classifies WeChat Files as Personal/Keep");
         KnowledgeHit unk = KnowledgeBase.ClassifyByProfile(100L * 1048576L, 80L * 1048576L, 0, 0, 0);
         EngineTests.Assert(unk.category == NodeCategory.Personal && unk.safety == SafetyLevel.Keep, "Profile fallback classifies >=50MB media as Personal/Keep");
@@ -36,7 +36,7 @@ class EngineTests {
         ScanNode root = DiskScanner.Scan(scanTmp, 3, null, null);
         EngineTests.Assert(root.size == 16L && root.fileCount == 1, "DiskScanner measures exact bytes (16)");
         DiskScanner.SaveCache("T", root);
-        ScanNode loaded = DiskScanner.LoadCache("T");
+        ScanNode? loaded = DiskScanner.LoadCache("T");
         EngineTests.Assert(loaded != null && loaded.size == 16L && loaded.children.Count == 1, "DiskScanner cache save/load roundtrip");
         EngineTests.CleanDirForce(scanTmp);
 

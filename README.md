@@ -47,7 +47,7 @@
 
 ### 生成精简发布包
 
-在已准备好目标平台运行时缓存的 SDK 上运行。脚本使用 `--publish -Oz --strip`，保留运行时安全检查与严格跨线程检查（`--strict-sendable`，空值检查暂保留 `--no-strict-null`）。Windows 使用图形子系统，程序会加载 EXE 内的图标。Linux 链接还需要 WSL Ubuntu，首次构建可先用下方静态构建命令生成运行时缓存。
+在已准备好目标平台运行时缓存的 SDK 上运行。脚本使用 `--publish -Oz --strip`，保留运行时安全检查、严格跨线程检查（`--strict-sendable`）与严格空值检查（`--strict-null`）。Windows 使用图形子系统，程序会加载 EXE 内的图标。Linux 链接还需要 WSL Ubuntu，首次构建可先用下方静态构建命令生成运行时缓存。
 
 ```powershell
 ./tools/build-release.ps1 win-x64

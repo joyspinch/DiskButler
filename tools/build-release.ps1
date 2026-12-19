@@ -7,7 +7,7 @@ Push-Location "$PSScriptRoot/.."
 try {
     $opts = @('--auto-stdlib', '--pkg-dir', "$Sdk/packages", '--target', $Target,
               '--publish', '-Oz', '--strip', '--no-runtime-from-source',
-              '--no-strict-null',
+              '--strict-sendable', '--strict-null',
               '--embed', 'src/DiskButler.html=src/DiskButler.html',
               '--embed', 'rules/knowledge.json=rules/knowledge.json',
               '--embed', 'assets=assets')

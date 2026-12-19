@@ -144,7 +144,7 @@ public partial class CleanupEngine {
     }
 
     // 三段式大文件/重复安装包去重扫描（大小相同 -> 首尾 4KB 采样 -> 全量 FNV-1a 64 位）
-    public static List<DuplicateGroup> FindDuplicateLargeFiles(string rootDir, long minSizeBytes, CancellationToken token) {
+    public static List<DuplicateGroup> FindDuplicateLargeFiles(string rootDir, long minSizeBytes, CancellationToken? token) {
         List<DuplicateGroup> groups = new List<DuplicateGroup>();
         if (!Directory.Exists(rootDir)) { return groups; }
 
@@ -213,7 +213,7 @@ public partial class CleanupEngine {
         return groups;
     }
 
-    private static void CollectLargeFiles(string dir, long minSize, CancellationToken token, List<string> paths, List<long> sizes) {
+    private static void CollectLargeFiles(string dir, long minSize, CancellationToken? token, List<string> paths, List<long> sizes) {
         if (token != null && token.IsCancellationRequested) { return; }
         int da = PlatformFs.GetFileAttrs(dir);
         if (da != -1 && (da & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) { return; }
@@ -248,7 +248,7 @@ public partial class CleanupEngine {
 
     private static string SampleHeadTailHash(string path, long totalSize) {
         nint buf = NativeMemory.Alloc(4096);
-        FileStream fs = null;
+        FileStream? fs = null;
         try {
             fs = FileStream.OpenRead(path);
             if (fs == null || fs.IsClosed()) { return ""; }
@@ -271,7 +271,7 @@ public partial class CleanupEngine {
 
     private static string FullFileHash(string path) {
         nint buf = NativeMemory.Alloc(65536);
-        FileStream fs = null;
+        FileStream? fs = null;
         try {
             fs = FileStream.OpenRead(path);
             if (fs == null || fs.IsClosed()) { return ""; }
