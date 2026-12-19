@@ -303,9 +303,10 @@ public partial class PlatformFs {
             while (true) {
                 nint ent = PlatformFs.PosixReaddir(dirp);
                 if (ent == 0) { break; }
+                if (PlatformFs.IsDotEntry(ent, nameOff)) { continue; }
+                if (!PlatformFs.StatAt(fd, ent + nameOff, false, st)) { continue; }
                 string name = PlatformFs.DirentName(ent, nameOff);
-                if (name == "" || name == "." || name == "..") { continue; }
-                if (!PlatformFs.StatAt(fd, ent + nameOff, false, st)) { return false; }
+                if (name == "") { continue; }
                 int attrs = PlatformFs.AttrsFromMode(PlatformFs.StatMode(st), name);
                 long size = 0L;
                 if ((attrs & FILE_ATTR_REPARSE_POINT) != 0) {
@@ -392,6 +393,90 @@ public partial class PlatformFs {
         }
         outBytesFiles[0] = totalBytes;
         outBytesFiles[1] = totalFiles;
+    }
+
+    // 低分配 POSIX 大文件子树扫描：仅对目录和 >= minBytes 的普通文件解码文件名，不跨挂载点/符号链接。
+    private static bool MatchesAnyPrefixLower(string pathLower, List<string> skipPrefixes) {
+        if (skipPrefixes == null || skipPrefixes.Count == 0) { return false; }
+        for (int i = 0; i < skipPrefixes.Count; i = i + 1) {
+            string d = skipPrefixes[i];
+            if (pathLower == d || pathLower.StartsWith(d + "/")) { return true; }
+        }
+        return false;
+    }
+
+    public static long PosixCollectLargeFiles(
+        string rootDir,
+        long minBytes,
+        CancellationToken token,
+        List<string> skipPrefixes,
+        List<string> hitPaths,
+        List<string> hitNames,
+        List<long> hitSizes,
+        List<long> hitTicks) {
+        long scannedFiles = 0L;
+        if (rootDir == null || rootDir.Length == 0) { return 0L; }
+        int nameOff = PlatformFs.DirentNameOff();
+        nint st = NativeMemory.Alloc(STAT_SIZE);
+        List<string> stack = new List<string>();
+        long rootDev = -1L;
+        try {
+            if (PlatformFs.StatPath(rootDir, true, st)) { rootDev = PlatformFs.StatDev(st); }
+            stack.Add(PlatformPaths.TrimDir(rootDir));
+            while (stack.Count > 0) {
+                if (token != null && token.IsCancellationRequested) { break; }
+                int last = stack.Count - 1;
+                string cur = stack[last];
+                stack.RemoveAt(last);
+                if (PlatformFs.MatchesAnyPrefixLower(cur.ToLower(), skipPrefixes)) { continue; }
+                nint dirp = PlatformFs.PosixOpendir(cur);
+                if (dirp == 0) { continue; }
+                try {
+                    int fd = PlatformFs.PosixDirfd(dirp);
+                    while (true) {
+                        nint ent = PlatformFs.PosixReaddir(dirp);
+                        if (ent == 0) { break; }
+                        if (PlatformFs.IsDotEntry(ent, nameOff)) { continue; }
+                        if (!PlatformFs.StatAt(fd, ent + nameOff, false, st)) { continue; }
+                        int type = PlatformFs.StatMode(st) & S_IFMT;
+                        if (type == S_IFDIR) {
+                            string name = PlatformFs.DirentName(ent, nameOff);
+                            if (name == "") { continue; }
+                            string sub = PlatformPaths.Combine(cur, name);
+                            long dev = PlatformFs.StatDev(st);
+                            if ((dev == rootDev || !PlatformFs.ForeignMount(sub, dev, rootDev))
+                                && !PlatformFs.MatchesAnyPrefixLower(sub.ToLower(), skipPrefixes)) {
+                                stack.Add(sub);
+                            }
+                        } else if (type == S_IFREG) {
+                            scannedFiles = scannedFiles + 1L;
+                            long sz = PlatformFs.StatLong(st, PlatformFs.StatOffSize());
+                            if (sz >= minBytes) {
+                                long alloc = PlatformFs.StatLong(st, PlatformFs.StatOffBlocks()) * 512L;
+                                if (alloc > 0L && alloc < sz) { sz = alloc; }
+                                if (sz >= minBytes) {
+                                    string name = PlatformFs.DirentName(ent, nameOff);
+                                    if (name != "") {
+                                        string full = PlatformPaths.Combine(cur, name);
+                                        if (!PlatformFs.MatchesAnyPrefixLower(full.ToLower(), skipPrefixes)) {
+                                            hitPaths.Add(full);
+                                            hitNames.Add(name);
+                                            hitSizes.Add(sz);
+                                            hitTicks.Add(PlatformFs.FileTimeFromUnix(PlatformFs.StatLong(st, PlatformFs.StatOffMtime())));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    PlatformFs.PosixClosedir(dirp);
+                }
+            }
+        } finally {
+            NativeMemory.Free(st);
+        }
+        return scannedFiles;
     }
 
     // 挂载表：Linux 读 /proc/mounts，macOS 解析 mount 输出

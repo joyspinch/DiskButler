@@ -171,6 +171,10 @@ public partial class PlatformFs {
 
     // 某路径是否系统卷上的路径（卷根或卷内任意子路径）
     public static bool IsOnSystemVolume(string path) {
+        if (path == null || path == "") { return false; }
+        #if !WINDOWS
+        if (!path.Trim().StartsWith("/")) { return false; }
+        #endif
         return PlatformPaths.IsSystemVolume(PlatformFs.VolumeRootOf(path));
     }
 

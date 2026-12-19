@@ -46,6 +46,10 @@ public class LargeFileEngine {
         string p = path.ToLower();
         if (p.Contains("/.trash/") || p.Contains("/.trashes/") || p.Contains("/.trash-") || p.Contains("/share/trash/")) { return true; }
         if (p == "/" || p == "/volumes" || p.StartsWith("//")) { return true; }
+        #if MACOS
+        // macOS 每用户临时目录位于 /var/folders 与 /private/var/folders，不应按系统核心目录拦截
+        if (p.StartsWith("/var/folders/") || p.StartsWith("/private/var/folders/")) { return false; }
+        #endif
         string[] protectedDirs = new string[19];
         protectedDirs[0] = "/bin";
         protectedDirs[1] = "/sbin";
@@ -200,7 +204,11 @@ public class LargeFileEngine {
             for (int w = 0; w < workers; w = w + 1) {
                 Thread.Start(() => {
                     List<LargeFileItem> localHits = new List<LargeFileItem>();
+                    #if WINDOWS
                     nint findData = NativeMemory.Alloc(592);
+                    #else
+                    nint findData = 0;
+                    #endif
                     try {
                         while (true) {
                             int idx = -1;
@@ -232,7 +240,9 @@ public class LargeFileEngine {
                             }
                         }
                     } finally {
+                        #if WINDOWS
                         NativeMemory.Free(findData);
+                        #endif
                     }
                     lock (sync) {
                         for (int k = 0; k < localHits.Count; k = k + 1) { results.Add(localHits[k]); }
@@ -372,45 +382,37 @@ public class LargeFileEngine {
             }
         }
         #else
-        // macOS / Linux：走平台层的目录枚举（readdir + fstatat），逻辑与 Windows 分支一致
-        List<string> stack = new List<string>();
-        stack.Add(rootDir);
-        string sep = PlatformPaths.Separator();
-        List<string> names = new List<string>();
-        List<long> sizes = new List<long>();
-        List<int> attrsList = new List<int>();
-        List<long> ticksList = new List<long>();
-        while (stack.Count > 0) {
-            if (token != null && token.IsCancellationRequested) { break; }
-            int last = stack.Count - 1;
-            string cur = stack[last];
-            stack.RemoveAt(last);
-            if (LargeFileEngine.IsProtectedSystemPath(cur)) { continue; }
-            names.Clear();
-            sizes.Clear();
-            attrsList.Clear();
-            ticksList.Clear();
-            PlatformFs.FastListDir(cur, names, sizes, attrsList, ticksList);
-            string prefix = cur.EndsWith(sep) ? cur : cur + sep;
-            for (int i = 0; i < names.Count; i = i + 1) {
-                int a = attrsList[i];
-                if ((a & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
-                    if ((a & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) { continue; }
-                    string sub = prefix + names[i];
-                    if (!LargeFileEngine.IsProtectedSystemPath(sub)) { stack.Add(sub); }
-                } else {
-                    scannedFiles = scannedFiles + 1L;
-                    long fsize = sizes[i];
-                    if (fsize >= minBytes) {
-                        string fpath = prefix + names[i];
-                        if ((a & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0) {
-                            fsize = PlatformFs.GetAllocatedFileSize(fpath, fsize);
-                        }
-                        if (fsize >= minBytes && !LargeFileEngine.IsProtectedSystemPath(fpath)) {
-                            outHits.Add(LargeFileEngine.ClassifyLargeFile(fpath, names[i], fsize, ticksList[i], nowTicks));
-                        }
-                    }
-                }
+        // macOS / Linux：走平台层零分配大文件扫描（仅对 >= minBytes 的文件解码名称）
+        List<string> skipPrefixes = new List<string>();
+        skipPrefixes.Add("/bin");
+        skipPrefixes.Add("/sbin");
+        skipPrefixes.Add("/lib");
+        skipPrefixes.Add("/lib64");
+        skipPrefixes.Add("/usr");
+        skipPrefixes.Add("/etc");
+        skipPrefixes.Add("/boot");
+        skipPrefixes.Add("/proc");
+        skipPrefixes.Add("/sys");
+        skipPrefixes.Add("/dev");
+        skipPrefixes.Add("/run");
+        skipPrefixes.Add("/var");
+        skipPrefixes.Add("/opt");
+        skipPrefixes.Add("/snap");
+        skipPrefixes.Add("/system");
+        skipPrefixes.Add("/library");
+        skipPrefixes.Add("/applications");
+        skipPrefixes.Add("/private/var");
+        skipPrefixes.Add("/private/etc");
+        List<string> hitPaths = new List<string>();
+        List<string> hitNames = new List<string>();
+        List<long> hitSizes = new List<long>();
+        List<long> hitTicks = new List<long>();
+        scannedFiles = PlatformFs.PosixCollectLargeFiles(
+            rootDir, minBytes, token, skipPrefixes, hitPaths, hitNames, hitSizes, hitTicks);
+        for (int i = 0; i < hitPaths.Count; i = i + 1) {
+            if (!LargeFileEngine.IsProtectedSystemPath(hitPaths[i])) {
+                outHits.Add(LargeFileEngine.ClassifyLargeFile(
+                    hitPaths[i], hitNames[i], hitSizes[i], hitTicks[i], nowTicks));
             }
         }
         #endif

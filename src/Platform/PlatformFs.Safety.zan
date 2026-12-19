@@ -11,6 +11,7 @@ public partial class PlatformFs {
             if ((path[k] & 255) == 0) { return false; }
         }
         string p = PlatformPaths.TrimDir(PlatformPaths.Native(path));
+        string orig = p;
         string sep = PlatformPaths.Separator();
         #if WINDOWS
         if (p.Length < 4 || p[1] != ':' || p[2] != '\\' || !"ABCDEFGHIJKLMNOPQRSTUVWXYZ".Contains(p.Substring(0, 1).ToUpper())) { return false; }
@@ -27,7 +28,17 @@ public partial class PlatformFs {
             if (leaf.EndsWith(" ") || leaf.EndsWith(".")) { return false; }
             #endif
             int a = PlatformFs.GetFileAttrs(p);
-            if (a != -1 && (a & (FILE_ATTR_REPARSE_POINT | FILE_ATTR_DEVICE)) != 0) { return false; }
+            if (a != -1 && (a & (FILE_ATTR_REPARSE_POINT | FILE_ATTR_DEVICE)) != 0) {
+                #if MACOS
+                if (p != orig && (a & FILE_ATTR_DEVICE) == 0 && PlatformFs.IsMacSystemRootSymlink(p)) {
+                    // macOS 标准系统根链接（/var -> private/var, /tmp -> private/tmp, /etc -> private/etc）作为祖先路径放行
+                } else {
+                    return false;
+                }
+                #else
+                return false;
+                #endif
+            }
             if (cut == 0) { break; }
             #if WINDOWS
             if (cut == 2) { break; }
@@ -36,6 +47,16 @@ public partial class PlatformFs {
         }
         return true;
     }
+
+    #if MACOS
+    private static bool IsMacSystemRootSymlink(string p) {
+        string target = PlatformFs.GetLinkTarget(p);
+        if (p == "/var") { return target == "private/var" || target == "/private/var"; }
+        if (p == "/tmp") { return target == "private/tmp" || target == "/private/tmp"; }
+        if (p == "/etc") { return target == "private/etc" || target == "/private/etc"; }
+        return false;
+    }
+    #endif
 
     // POSIX SDK 的 File.GetLastWriteTime 尚返回 0，使用与枚举一致的 stat 秒数。
     public static long ModifiedSeconds(string path) {

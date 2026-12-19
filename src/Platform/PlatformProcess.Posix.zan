@@ -9,7 +9,7 @@ namespace DiskButler.Platform;
 #if !WINDOWS
 
 // PlatformProcess 的 macOS / Linux 实现。
-// 进程信息：Linux 直接读 /proc；macOS 没有 /proc，用系统自带的 ps（-o comm 即完整可执行路径）。
+// 进程信息：Linux 直接读 /proc；macOS 直接调用 libproc（proc_listallpids / proc_pidpath / proc_pidinfo），零子进程开销且兼容沙盒。
 public partial class PlatformProcess {
     [DllImport("crt", EntryPoint = "getpid")]
     private static extern int PosixGetpid();
@@ -19,6 +19,20 @@ public partial class PlatformProcess {
 
     [DllImport("crt", EntryPoint = "readlink")]
     private static extern long PosixReadlink(string path, byte[] buf, int size);
+
+    #if MACOS
+    [DllImport("crt", EntryPoint = "proc_listallpids")]
+    private static extern int MacProcListAllPids(nint buf, int bufSize);
+
+    [DllImport("crt", EntryPoint = "proc_pidpath")]
+    private static extern int MacProcPidPath(int pid, byte[] buf, int bufSize);
+
+    [DllImport("crt", EntryPoint = "proc_name")]
+    private static extern int MacProcName(int pid, byte[] buf, int bufSize);
+
+    [DllImport("crt", EntryPoint = "proc_pidinfo")]
+    private static extern int MacProcPidInfo(int pid, int flavor, long arg, nint buf, int bufSize);
+    #endif
 
     private const int SIGTERM = 15;
     private const int SIGKILL = 9;
@@ -137,24 +151,21 @@ public partial class PlatformProcess {
         return (int)v;
     }
 
-    private static List<string> RunPs(string format, string select) {
-        try {
-            List<string> args = new List<string>();
-            args.Add("-o");
-            args.Add(format);
-            if (select == "") {
-                args.Add("-a");
-            } else {
-                args.Add("-p");
-                args.Add(select);
-            }
-            ProcessResult r = Process.CaptureSafe("/bin/ps", args, 6000);
-            if (r == null || r.lines == null) { return new List<string>(); }
-            return r.lines;
-        } catch (Exception _ex) {
-            return new List<string>();
+    #if MACOS
+    private static string MacReadPidNameOrPath(int pid, byte[] pathBuf, byte[] nameBuf) {
+        int len = PlatformProcess.MacProcPidPath(pid, pathBuf, 4096);
+        if (len > 0) {
+            if (len > 4096) { len = 4096; }
+            return pathBuf.ToStr(0, len);
         }
+        int nlen = PlatformProcess.MacProcName(pid, nameBuf, 256);
+        if (nlen > 0) {
+            if (nlen > 256) { nlen = 256; }
+            return nameBuf.ToStr(0, nlen);
+        }
+        return "";
     }
+    #endif
 
     public static void PosixListRunningProcesses(List<int> pids, List<string> names) {
         #if LINUX
@@ -171,18 +182,28 @@ public partial class PlatformProcess {
             pids.Add(pid);
             names.Add(nm);
         }
-        #else
-        List<string> lines = PlatformProcess.RunPs("pid=,comm=", "");
-        for (int i = 0; i < lines.Count; i = i + 1) {
-            string line = lines[i].Trim();
-            if (line == "") { continue; }
-            int sp = line.IndexOf(" ", 0);
-            if (sp < 0) { continue; }
-            int pid = PlatformProcess.ParsePid(line.Substring(0, sp));
-            string nm = line.Substring(sp + 1).Trim();
-            if (pid <= 0 || nm == "") { continue; }
-            pids.Add(pid);
-            names.Add(nm);
+        #elif MACOS
+        int est = PlatformProcess.MacProcListAllPids(0, 0);
+        if (est <= 0) { return; }
+        int cap = est + 128;
+        nint pidBuf = NativeMemory.Alloc(cap * 4);
+        byte[] pathBuf = new byte[4096];
+        byte[] nameBuf = new byte[256];
+        try {
+            int count = PlatformProcess.MacProcListAllPids(pidBuf, cap * 4);
+            if (count <= 0) { return; }
+            if (count > cap) { count = cap; }
+            Span<int> sp = new Span<int>(pidBuf, count);
+            for (int i = 0; i < count; i = i + 1) {
+                int pid = sp[i];
+                if (pid <= 0) { continue; }
+                string nm = PlatformProcess.MacReadPidNameOrPath(pid, pathBuf, nameBuf);
+                if (nm == "") { continue; }
+                pids.Add(pid);
+                names.Add(nm);
+            }
+        } finally {
+            NativeMemory.Free(pidBuf);
         }
         #endif
     }
@@ -194,11 +215,20 @@ public partial class PlatformProcess {
         string rss = PlatformProcess.ProcField(PlatformProcess.ReadLines("/proc/" + Convert.ToString(pid) + "/status"), "VmRSS:");
         long kb = PlatformProcess.ParseLeadingLong(rss);
         return kb < 0L ? -1L : kb * 1024L;
+        #elif MACOS
+        // PROC_PIDTASKINFO = 4, sizeof(struct proc_taskinfo) = 96, offsetof(pti_resident_size) = 8
+        nint ti = NativeMemory.Alloc(96);
+        try {
+            NativeMemory.Fill(ti, 0, 96);
+            int got = PlatformProcess.MacProcPidInfo(pid, 4, 0L, ti, 96);
+            if (got < 96) { return -1L; }
+            long rss = new Span<long>(ti + 8, 1)[0];
+            return rss > 0L ? rss : -1L;
+        } finally {
+            NativeMemory.Free(ti);
+        }
         #else
-        List<string> lines = PlatformProcess.RunPs("rss=", Convert.ToString(pid));
-        if (lines.Count == 0) { return -1L; }
-        long kb = PlatformProcess.ParseLeadingLong(lines[0].Trim());
-        return kb <= 0L ? -1L : kb * 1024L;
+        return -1L;
         #endif
     }
 
@@ -214,9 +244,12 @@ public partial class PlatformProcess {
         // 文件被替换或删除后内核会在链接目标后追加 " (deleted)"
         if (exe.EndsWith(" (deleted)")) { exe = exe.Substring(0, exe.Length - 10); }
         return exe;
+        #elif MACOS
+        byte[] pathBuf = new byte[4096];
+        byte[] nameBuf = new byte[256];
+        return PlatformProcess.MacReadPidNameOrPath(pid, pathBuf, nameBuf);
         #else
-        List<string> lines = PlatformProcess.RunPs("comm=", Convert.ToString(pid));
-        return lines.Count > 0 ? lines[0].Trim() : "";
+        return "";
         #endif
     }
 
