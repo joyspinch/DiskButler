@@ -91,6 +91,11 @@ run_tests() {
 
     echo "=== 运行 PlatformTests ==="
     "$OUT_DIR/PlatformTests"
+
+    if [ -x "$OUT_DIR/DiskButler" ]; then
+        echo "=== 运行 GUI 离屏冒烟测试 ==="
+        DISKBUTLER_OFFSCREEN_SMOKE=1 "$OUT_DIR/DiskButler"
+    fi
 }
 
 case "$MODE" in

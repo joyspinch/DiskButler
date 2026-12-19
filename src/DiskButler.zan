@@ -29,6 +29,10 @@ partial class DiskButler : Form {
         // 精简桌面环境可能没有中文字体。仅为本应用注册随包字体。
         Zan.Gui.Graphics.Font.SystemFontCatalog.AddFontDirectory(PlatformPaths.Combine(Environment.ExeDir(), "fonts"));
         #endif
+        if (Environment.GetEnvironmentVariable("DISKBUTLER_OFFSCREEN_SMOKE") == "1") {
+            Environment.Exit(DiskButler.RunOffscreenSmokeTest());
+            return;
+        }
         Html.Install();
         DiskButler win = new DiskButler();
         WeakReference<DiskButler> self = new WeakReference<DiskButler>(win);
@@ -36,6 +40,40 @@ partial class DiskButler : Form {
             DiskButler w = self.Target;
             if (w != null) { w.RegisterHandlers(b); }
         });
+    }
+
+    static int RunOffscreenSmokeTest() {
+        DiskButler win = new DiskButler();
+        Form f = win.ShowOffscreenForTest();
+        if (f == null) {
+            Console.WriteLine("FAIL offscreen form null");
+            return 1;
+        }
+        if (win.driveRoots.Count == 0) {
+            Console.WriteLine("FAIL no fixed volumes detected");
+            return 1;
+        }
+        if (win.advisorGrid == null || win.cleanupGrid == null || win.largeFilesGrid == null
+            || win.candidatesGrid == null || win.ledgerGrid == null || win.startupGrid == null || win.memoryGrid == null) {
+            Console.WriteLine("FAIL one or more DataGrids failed to initialize");
+            return 1;
+        }
+        int[] tabs = new int[] { 7, 0, 1, 2, 3, 4, 5, 6, 7 };
+        for (int i = 0; i < tabs.Length; i = i + 1) {
+            win.SwitchTab(tabs[i]);
+            if (win.activeTab != tabs[i]) {
+                Console.WriteLine("FAIL SwitchTab mismatch at " + Convert.ToString(tabs[i]));
+                return 1;
+            }
+        }
+        if (win.cleanupRows.Count == 0) {
+            Console.WriteLine("FAIL cleanup whitelist metadata empty");
+            return 1;
+        }
+        Console.WriteLine("PASS offscreen GUI smoke test (8 tabs, 7 grids, "
+            + Convert.ToString(win.driveRoots.Count) + " volume(s), "
+            + Convert.ToString(win.cleanupRows.Count) + " cleanup rules)");
+        return 0;
     }
 
     public static Control CreateControl(string kind) {
