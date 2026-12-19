@@ -14,6 +14,13 @@ using DiskButler.Models;
 using DiskButler.Platform;
 using DiskButler.Engine;
 
+#if WINDOWS
+class CrushAudio {
+    [DllImport("winmm", EntryPoint = "PlaySoundW")]
+    public static extern int PlaySound(byte[] wav, nint module, int flags);
+}
+#endif
+
 partial class DiskButler {
     void ShowMoreTools(bool open) {
         moreOpen = open;
@@ -44,10 +51,7 @@ partial class DiskButler {
         SyncCrushControls();
     }
 
-    #if WINDOWS
-    [DllImport("winmm", EntryPoint = "PlaySoundW")]
-    private static extern int PlayCrushSound(byte[] wav, nint module, int flags);
-    #endif
+
 
     void ShowCrushFrame(int frame) {
         Control scene = this.Ctl("CrushScene");
@@ -69,7 +73,7 @@ partial class DiskButler {
                 Thread.Start(() => {
                     try {
                         byte[] wav = File.ReadAllBytes("assets/crush/hit.wav");
-                        if (wav != null && wav.Length > 44) { DiskButler.PlayCrushSound(wav, (nint)0, 6); }
+                        if (wav != null && wav.Length > 44) { CrushAudio.PlaySound(wav, (nint)0, 6); }
                     } catch (Exception) { }
                 });
             }
