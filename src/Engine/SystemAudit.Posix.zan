@@ -439,7 +439,7 @@ public partial class SystemAudit {
             Process.RunSafe("/bin/launchctl", args, 6000);
         }
         #endif
-        message = "已将启动项「" + name + "」移入回收站（误删可随时还原，软件本体未受影响）";
+        message = "已将启动项「" + name + "」移入" + PlatformPaths.TrashName() + "（误删可随时还原，软件本体未受影响）";
         return true;
     }
 
@@ -464,23 +464,37 @@ public partial class SystemAudit {
         return v;
     }
 
-    // 解析 "total = 3072.00M" 这类写法，返回 MB
+    // 解析 "total = 3072.00M" 或 "used = 2.50G" 这类写法，返回 MB
     private static long ParseSizeMb(string s, string key) {
         int k = s.IndexOf(key, 0);
         if (k < 0) { return 0L; }
         string rest = s.Substring(k + key.Length).Trim();
-        string num = "";
-        for (int i = 0; i < rest.Length; i = i + 1) {
-            int c = rest[i] & 255;
+        int pos = 0;
+        long whole = 0L;
+        while (pos < rest.Length) {
+            int c = rest[pos] & 255;
             if (c < 48 || c > 57) { break; }
-            num = num + rest.Substring(i, 1);
+            whole = whole * 10L + (long)(c - 48);
+            pos = pos + 1;
         }
-        long mb = SystemAudit.ParseLeadingLong(num);
-        string tail = rest.Substring(num.Length);
-        while (tail.StartsWith(" ")) { tail = tail.Substring(1); }
-        if (tail.StartsWith("G")) { mb = mb * 1024L; }
-        if (tail.StartsWith("K")) { mb = mb / 1024L; }
-        return mb;
+        long frac = 0L;
+        long fracScale = 1L;
+        if (pos < rest.Length && (rest[pos] & 255) == 46) {
+            pos = pos + 1;
+            while (pos < rest.Length) {
+                int c = rest[pos] & 255;
+                if (c < 48 || c > 57) { break; }
+                if (fracScale < 1000L) {
+                    frac = frac * 10L + (long)(c - 48);
+                    fracScale = fracScale * 10L;
+                }
+                pos = pos + 1;
+            }
+        }
+        string tail = rest.Substring(pos).Trim().ToUpper();
+        if (tail.StartsWith("G")) { return whole * 1024L + (frac * 1024L) / fracScale; }
+        if (tail.StartsWith("K")) { return whole / 1024L; }
+        return whole;
     }
 
     public static void PosixCheckPagefile(PagefileReport rep) {
