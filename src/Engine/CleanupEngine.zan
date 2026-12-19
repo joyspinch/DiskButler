@@ -468,7 +468,7 @@ public partial class CleanupEngine {
         recycle.group = "个人与数据";
         recycle.kind = "data";
         recycle.safety = SafetyLevel.Caution;
-        recycle.description = "清空所有磁盘的回收站，请确认其中已无需要恢复的文件。";
+        recycle.description = "清空所有磁盘的" + PlatformPaths.TrashName() + "，请确认其中已无需要恢复的文件。";
         #if !WINDOWS
         recycle.description = "清空" + PlatformPaths.TrashName() + "里的全部内容，请确认其中已无需要恢复的文件。";
         #endif
@@ -870,7 +870,7 @@ public partial class CleanupEngine {
                     report.freedBytes = report.freedBytes + rbBytes;
                     if (rbBytes > 0) { report.deletedFiles = report.deletedFiles + 1; }
                 } else if (rbBytes > 0) {
-                    report.errors.Add("清空回收站失败或部分文件仍在使用中");
+                    report.errors.Add("清空" + PlatformPaths.TrashName() + "失败或部分文件仍在使用中");
                 }
                 continue;
             }

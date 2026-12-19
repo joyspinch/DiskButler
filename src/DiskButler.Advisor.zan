@@ -251,7 +251,7 @@ partial class DiskButler {
             return;
         }
         advisorConfirmText = "永久删除 " + Convert.ToString(pendingAdvisorCleanIds.Count) + " 项旧缓存，约 "
-            + DiskScanner.FormatBytes(totalBytes) + "。无法从回收站恢复。需要逐项选择请打开「垃圾清理」。";
+            + DiskScanner.FormatBytes(totalBytes) + "。无法从" + PlatformPaths.TrashName() + "恢复。需要逐项选择请打开「垃圾清理」。";
         SetVisible("AdvisorConfirmBar", true);
         globalStatus = "请核对上方安全清理确认栏";
         this.GetApp().RequestRedraw();

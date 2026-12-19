@@ -445,7 +445,7 @@ public class LargeFileEngine {
                 rep.totalBytes = rep.totalBytes + sz;
             } else {
                 rep.skippedCount = rep.skippedCount + 1;
-                rep.errors.Add("移入回收站失败（可能正被程序占用）：" + p);
+                rep.errors.Add("移入" + PlatformPaths.TrashName() + "失败（可能正被程序占用）：" + p);
             }
         }
         rep.message = "已移入" + PlatformPaths.TrashName() + " " + Convert.ToString(rep.processedCount) + " 个（"

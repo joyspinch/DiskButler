@@ -47,14 +47,14 @@ public class DiskAdvisor {
         row.ActionKind = "clean";
         row.RefId = it.id;
         row.Name = it.name;
-        row.PathDisplay = it.targetPath != "" ? it.targetPath : (it.paths.Count > 0 ? it.paths[0] : "系统回收站");
+        row.PathDisplay = it.targetPath != "" ? it.targetPath : (it.paths.Count > 0 ? it.paths[0] : ("系统" + PlatformPaths.TrashName()));
         row.SizeBytes = it.size;
         row.SizeText = DiskScanner.FormatBytes(it.size);
         row.NeedAdmin = it.needAdmin && !isAdmin;
         if (it.moveToRecycleBin) {
             row.VerdictBadge = "可进回收站";
-            row.ActionBtnText = "进回收站";
-            row.ReasonText = "清空前可从回收站取回 · " + it.description;
+            row.ActionBtnText = "进" + PlatformPaths.TrashName();
+            row.ReasonText = "清空前可从" + PlatformPaths.TrashName() + "取回 · " + it.description;
         } else if (it.safety != SafetyLevel.Safe || it.needAdmin || it.id == "recycle-bin") {
             row.VerdictBadge = "需确认";
             row.ActionBtnText = "查看详情";
@@ -144,7 +144,7 @@ public class DiskAdvisor {
             row.SizeText = "待体检";
             row.NeedAdmin = d.needAdmin && !isAdmin;
             row.VerdictBadge = d.moveToRecycleBin ? "可进回收站" : (d.safety == SafetyLevel.Safe && !d.needAdmin ? "可直接清理" : "需确认");
-            row.ActionBtnText = d.moveToRecycleBin ? "进回收站" : "去清理";
+            row.ActionBtnText = d.moveToRecycleBin ? ("进" + PlatformPaths.TrashName()) : "去清理";
             row.ReasonText = d.description;
             list.Add(row);
         }

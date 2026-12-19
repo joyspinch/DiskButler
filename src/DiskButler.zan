@@ -485,7 +485,7 @@ partial class DiskButler : Form {
         ShowMoreTools(false);
         SyncCrushControls();
         SwitchTab(7);
-        globalStatus = "本地运行 · 先扫描再选择。不会自动清空回收站或搬动文件。";
+        globalStatus = "本地运行 · 先扫描再选择。不会自动清空" + PlatformPaths.TrashName() + "或搬动文件。";
         WireTreemapClick();
         TryLoadCachedDrive(selectedTargetPath);
     }

@@ -281,6 +281,12 @@ class PlatformTests {
         PlatformProcess.ListRunningProcesses(allPids, allNames);
         PlatformTests.Assert(me > 0 && allPids.Count > 0, "ListRunningProcesses returns processes (" + Convert.ToString(allPids.Count) + ")");
         PlatformTests.Assert(PlatformProcess.IsProcessAlive(me), "IsProcessAlive self");
+        #if MACOS
+        string macExe = PlatformProcess.GetProcessExePath(me);
+        PlatformTests.Assert(macExe != "" && macExe.Contains("PlatformTests"), "GetProcessExePath resolves self (" + macExe + ")");
+        long macRss = PlatformProcess.GetProcessMemoryBytes(me);
+        PlatformTests.Assert(macRss > 0L, "GetProcessMemoryBytes reads RSS (" + DiskScanner.FormatBytes(macRss) + ")");
+        #endif
         PlatformTests.Assert(PlatformProcess.GetUserFolderPath("downloads") != "", "GetUserFolderPath resolves downloads");
         #endif
 
@@ -467,6 +473,20 @@ class PlatformTests {
             if (migDst != "" && PlatformFs.GetFileAttrs(migDst) != -1) { Directory.DeleteRecursive(migDst); }
         }
         #endif
+
+        // 13. 大文件零分配扫描、磁盘扫描树与内存/交换空间体检端到端回归
+        List<LargeFileItem> largeHits = LargeFileEngine.ScanLargeFiles(scratch, 10L, null, null);
+        PlatformTests.Assert(largeHits.Count == 2 && largeHits[0].sizeBytes == 16L && largeHits[1].sizeBytes == 16L,
+            "LargeFileEngine.ScanLargeFiles filters by minBytes (found " + Convert.ToString(largeHits.Count) + ")");
+        ScanNode tree = DiskScanner.Scan(scratch, 2, null, null);
+        PlatformTests.Assert(tree != null && tree.size == 37L && tree.fileCount == 3L,
+            "DiskScanner.Scan measures exact scratch tree (" + (tree != null ? Convert.ToString(tree.size) : "null") + " B)");
+        PagefileReport pf = SystemAudit.CheckPagefile();
+        PlatformTests.Assert(pf != null && pf.configuredText != "" && pf.activeText != "",
+            "SystemAudit.CheckPagefile reports swap/pagefile (" + (pf != null ? pf.activeText : "") + ")");
+        List<ProcessMemoryItem> topMem = SystemAudit.TopMemoryProcesses();
+        PlatformTests.Assert(topMem.Count > 0 && topMem[0].memoryBytes > 0L,
+            "SystemAudit.TopMemoryProcesses ranks processes (" + Convert.ToString(topMem.Count) + " groups)");
 
         Directory.DeleteRecursive(scratch);
         Console.WriteLine("TOTAL FAILURES: " + Convert.ToString(PlatformTests.failures));
