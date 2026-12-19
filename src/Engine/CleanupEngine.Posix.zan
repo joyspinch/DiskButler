@@ -1,0 +1,171 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+#if !WINDOWS
+
+// CleanupEngine 的 macOS / Linux 实现：清理白名单与系统级体检。
+// 只收公认可再生的目录，宁缺毋滥——不做 /tmp、~/.cache 这类整目录通配（里面可能有模型权重、
+// 运行中的套接字）；要靠官方命令才能安全收缩的系统区（日志、包管理器缓存、容器）只报占用、不代删。
+public partial class CleanupEngine {
+
+    private static CleanupRuleDef PosixRule(string id, string name, string group, string kind, string description) {
+        CleanupRuleDef r = new CleanupRuleDef();
+        r.id = id;
+        r.name = name;
+        r.group = group;
+        r.kind = kind;
+        r.safety = SafetyLevel.Safe;
+        r.description = description;
+        return r;
+    }
+
+    // 可展开子目录的规则根目录，直接取自白名单里的可展开规则，避免两处各写一份
+    public static List<string> PosixAllowedTempRoots() {
+        List<string> roots = new List<string>();
+        List<CleanupRuleDef> defs = new List<CleanupRuleDef>();
+        CleanupEngine.BuildPosixWhitelist(defs);
+        for (int i = 0; i < defs.Count; i = i + 1) {
+            if (!defs[i].expandSubdirs) { continue; }
+            for (int p = 0; p < defs[i].paths.Count; p = p + 1) { roots.Add(defs[i].paths[p]); }
+        }
+        return roots;
+    }
+
+    public static void BuildPosixWhitelist(List<CleanupRuleDef> rules) {
+        string home = PlatformPaths.HomeDir();
+
+        #if MACOS
+        // 1. 应用缓存：每个应用一行，只清 7 天前的文件，不默认勾选
+        CleanupRuleDef cache = CleanupEngine.PosixRule("mac-user-cache", "应用缓存 (~/Library/Caches)", "系统缓存", "cache",
+            "macOS 与应用存放可再生缓存的位置。按应用逐行列出，只清理 7 天前的文件；个别应用之后会按需重建缓存。");
+        cache.safety = SafetyLevel.Caution;
+        cache.minAgeDays = 7;
+        cache.expandSubdirs = true;
+        cache.subdirsOnly = true;
+        cache.subItemLabel = "缓存目录 · ";
+        cache.paths.Add(home + "/Library/Caches");
+        rules.Add(cache);
+
+        // 2. 用户日志与崩溃报告（移入废纸篓，留一次后悔机会）
+        CleanupRuleDef logs = CleanupEngine.PosixRule("mac-user-logs", "用户日志与崩溃报告 (~/Library/Logs)", "系统更新与日志", "junk",
+            "应用与系统写入用户目录的日志、崩溃报告，只清理 7 天前的文件，清理时移入废纸篓。");
+        logs.safety = SafetyLevel.Caution;
+        logs.moveToRecycleBin = true;
+        logs.minAgeDays = 7;
+        logs.paths.Add(home + "/Library/Logs");
+        rules.Add(logs);
+
+        // 3. Xcode 可再生的开发缓存
+        CleanupRuleDef xcode = CleanupEngine.PosixRule("mac-xcode-cache", "Xcode 开发缓存 (DerivedData / 模拟器缓存)", "系统缓存", "cache",
+            "编译中间产物与模拟器缓存，删除后下次编译或启动模拟器时自动重建。");
+        xcode.paths.Add(home + "/Library/Developer/Xcode/DerivedData");
+        xcode.paths.Add(home + "/Library/Developer/CoreSimulator/Caches");
+        rules.Add(xcode);
+
+        string codeDir = home + "/Library/Application Support/Code";
+        #else
+        // 1. 缩略图缓存
+        CleanupRuleDef thumbs = CleanupEngine.PosixRule("linux-thumbnails", "缩略图缓存 (~/.cache/thumbnails)", "系统缓存", "junk",
+            "文件管理器生成的图片 / 视频缩略图，删除后浏览时自动重建。");
+        thumbs.paths.Add(home + "/.cache/thumbnails");
+        rules.Add(thumbs);
+
+        // 2. 浏览器缓存（Chrome / Chromium / Edge / Firefox；只清缓存子目录，不碰书签、密码、登录状态）
+        CleanupRuleDef browser = CleanupEngine.PosixRule("linux-browser-cache", "浏览器缓存 (Chrome / Edge / Firefox)", "系统缓存", "cache",
+            "网页资源缓存，建议先退出浏览器再清理；不涉及书签、密码与登录状态。");
+        CleanupEngine.AddBrowserProfileCaches(browser.paths, home + "/.cache/google-chrome");
+        CleanupEngine.AddBrowserProfileCaches(browser.paths, home + "/.cache/chromium");
+        CleanupEngine.AddBrowserProfileCaches(browser.paths, home + "/.cache/microsoft-edge");
+        CleanupEngine.AddFirefoxCaches(browser.paths, home + "/.cache/mozilla/firefox");
+        CleanupEngine.AddFirefoxCaches(browser.paths, home + "/.mozilla/firefox");
+        rules.Add(browser);
+
+        // 3. JetBrains IDE 索引缓存与日志
+        CleanupRuleDef jb = CleanupEngine.PosixRule("linux-jetbrains-cache", "JetBrains 索引缓存与日志 (~/.cache/JetBrains)", "系统缓存", "cache",
+            "IDE 的索引与编译缓存，删除后下次打开项目时重新建立索引。");
+        CleanupEngine.AddJetBrainsCaches(jb.paths, home + "/.cache/JetBrains");
+        rules.Add(jb);
+
+        // 4. 系统级：崩溃转储与包管理器下载缓存（需要管理员权限）
+        CleanupRuleDef sys = CleanupEngine.PosixRule("linux-system-cache", "崩溃转储与包管理器缓存 (/var/crash, dnf)", "系统垃圾", "junk",
+            "Apport 崩溃转储，以及 dnf / yum 下载的安装包缓存和 apt 未完成的下载；删除系统级文件需要管理员权限。");
+        sys.needAdmin = true;
+        sys.paths.Add("/var/crash");
+        sys.paths.Add("/var/cache/dnf");
+        sys.paths.Add("/var/cache/yum");
+        sys.paths.Add("/var/cache/apt/archives/partial");
+        rules.Add(sys);
+
+        string codeDir = home + "/.config/Code";
+        #endif
+
+        // 开发工具链缓存与编辑器缓存（两平台路径一致）
+        CleanupRuleDef dev = CleanupEngine.PosixRule("posix-dev-cache", "开发工具链缓存 (npm / pip / Gradle / Cargo…)", "系统缓存", "cache",
+            "各语言包管理器下载的副本与编译缓存，删除后下次构建时按需重新下载。");
+        dev.paths.Add(home + "/.npm/_cacache");
+        dev.paths.Add(home + "/.cache/pip");
+        dev.paths.Add(home + "/.cache/uv");
+        dev.paths.Add(home + "/.yarn/berry/cache");
+        dev.paths.Add(home + "/.gradle/caches");
+        dev.paths.Add(home + "/.cargo/registry/cache");
+        dev.paths.Add(home + "/.nuget/packages");
+        rules.Add(dev);
+
+        CleanupRuleDef ide = CleanupEngine.PosixRule("posix-ide-cache", "VS Code 缓存与日志", "系统缓存", "cache",
+            "VS Code 的页面 / 扩展缓存与运行日志，不含设置、扩展和工作区状态。");
+        ide.paths.Add(codeDir + "/Cache");
+        ide.paths.Add(codeDir + "/Code Cache");
+        ide.paths.Add(codeDir + "/CachedData");
+        ide.paths.Add(codeDir + "/CachedExtensionVSIXs");
+        ide.paths.Add(codeDir + "/logs");
+        rules.Add(ide);
+    }
+
+    // 系统级占用只报不删：这些区域要么要靠官方命令才能安全收缩，要么普通用户无权读取
+    public static void PosixInspectSystemSpecials(SystemSpecialStatus st) {
+        List<string> parts = new List<string>();
+        #if MACOS
+        string home = PlatformPaths.HomeDir();
+        CleanupEngine.PosixAdvice(parts, "Xcode 设备支持文件",
+            CleanupEngine.QuickDirSize(home + "/Library/Developer/Xcode/iOS DeviceSupport"),
+            "只有连接旧版 iOS 设备调试时才需要，可在 Xcode 的 Devices 窗口里删除");
+        CleanupEngine.PosixAdvice(parts, "系统交换与休眠镜像 (/private/var/vm)",
+            CleanupEngine.QuickDirSize("/private/var/vm"),
+            "由系统自动管理，空间紧张时重启即可回收");
+        #else
+        CleanupEngine.PosixAdvice(parts, "系统日志 (journald)",
+            CleanupEngine.QuickDirSize("/var/log/journal"),
+            "管理员执行 journalctl --vacuum-size=200M 收缩");
+        CleanupEngine.PosixAdvice(parts, "apt 安装包缓存",
+            CleanupEngine.QuickDirSize("/var/cache/apt/archives"),
+            "管理员执行 apt clean 清空");
+        CleanupEngine.PosixAdvice(parts, "pacman 安装包缓存",
+            CleanupEngine.QuickDirSize("/var/cache/pacman/pkg"),
+            "用 paccache -r 只保留当前版本");
+        CleanupEngine.PosixAdvice(parts, "崩溃转储 (coredump)",
+            CleanupEngine.QuickDirSize("/var/lib/systemd/coredump"),
+            "用 coredumpctl vacuum-time=7d 清理");
+        CleanupEngine.PosixAdvice(parts, "容器数据 (/var/lib/docker)",
+            CleanupEngine.QuickDirSize("/var/lib/docker"),
+            "用 docker system prune 清理无用镜像与构建缓存");
+        #endif
+
+        string text = "";
+        for (int i = 0; i < parts.Count; i = i + 1) {
+            text = text + (i > 0 ? " | " : "") + parts[i];
+        }
+        st.summary = text == "" ? "未发现需要专项处理的系统级占用" : text;
+    }
+
+    private static void PosixAdvice(List<string> parts, string label, long bytes, string how) {
+        if (bytes < 104857600L) { return; } // 不足 100MB 不值得单列
+        parts.Add(label + " " + DiskScanner.FormatBytes(bytes) + "：" + how);
+    }
+}
+
+#endif

@@ -1,0 +1,404 @@
+using System;
+using System.Collections.Generic;
+using DiskButler.Models;
+
+namespace DiskButler.Platform;
+
+// 平台进程与用户目录能力层：平台无关入口 + Windows 实现（KnownFolder、进程快照、WM_CLOSE 优雅退出、USN 枚举）；
+// macOS / Linux 实现见 PlatformProcess.Posix.zan。
+public partial class PlatformProcess {
+    #if WINDOWS
+    [DllImport("ole32", EntryPoint = "IIDFromString")]
+    private static extern int WinIIDFromString(nint lpsz, nint lpiid);
+
+    [DllImport("ole32", EntryPoint = "CoTaskMemFree")]
+    private static extern void WinCoTaskMemFree(nint pv);
+
+    [DllImport("shell32", EntryPoint = "SHGetKnownFolderPath")]
+    private static extern int WinSHGetKnownFolderPath(nint rfid, int dwFlags, nint hToken, nint ppszPath);
+
+    [DllImport("shell32", EntryPoint = "SHSetKnownFolderPath")]
+    private static extern int WinSHSetKnownFolderPath(nint rfid, int dwFlags, nint hToken, nint pszPath);
+
+    [DllImport("kernel32", EntryPoint = "CreateFileW")]
+    private static extern nint WinCreateFileW(
+        nint lpFileName, int dwDesiredAccess, int dwShareMode,
+        nint lpSecurityAttributes, int dwCreationDisposition,
+        int dwFlagsAndAttributes, nint hTemplateFile);
+
+    [DllImport("kernel32", EntryPoint = "DeviceIoControl")]
+    private static extern int WinDeviceIoControl(
+        nint hDevice, int dwIoControlCode,
+        nint lpInBuffer, int nInBufferSize,
+        nint lpOutBuffer, int nOutBufferSize,
+        nint lpBytesReturned, nint lpOverlapped);
+
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int WinCloseHandle(nint h);
+
+    [DllImport("kernel32", EntryPoint = "CreateToolhelp32Snapshot")]
+    private static extern nint WinCreateSnapshot(int flags, int pid);
+
+    [DllImport("kernel32", EntryPoint = "Process32FirstW")]
+    private static extern int WinProcess32FirstW(nint snap, nint entry);
+
+    [DllImport("kernel32", EntryPoint = "Process32NextW")]
+    private static extern int WinProcess32NextW(nint snap, nint entry);
+
+    [DllImport("kernel32", EntryPoint = "OpenProcess")]
+    private static extern nint WinOpenProcess(int access, int inherit, int pid);
+
+    [DllImport("psapi", EntryPoint = "GetProcessMemoryInfo")]
+    private static extern int WinGetProcessMemoryInfo(nint proc, nint counters, int cb);
+
+    [DllImport("kernel32", EntryPoint = "QueryFullProcessImageNameW")]
+    private static extern int WinQueryFullProcessImageNameW(nint proc, int flags, nint buf, nint size);
+
+    [DllImport("kernel32", EntryPoint = "GetCurrentProcessId")]
+    private static extern int WinGetCurrentProcessId();
+
+    [DllImport("kernel32", EntryPoint = "WaitForSingleObject")]
+    private static extern int WinWaitForSingleObject(nint handle, int timeoutMs);
+
+    [DllImport("kernel32", EntryPoint = "TerminateProcess")]
+    private static extern int WinTerminateProcess(nint proc, int exitCode);
+
+    [DllImport("user32", EntryPoint = "FindWindowExW")]
+    private static extern nint WinFindWindowExW(nint hwndParent, nint hwndChildAfter, nint lpszClass, nint lpszWindow);
+
+    [DllImport("user32", EntryPoint = "GetWindowThreadProcessId")]
+    private static extern int WinGetWindowThreadProcessId(nint hwnd, nint lpdwProcessId);
+
+    [DllImport("user32", EntryPoint = "PostMessageW")]
+    private static extern int WinPostMessageW(nint hwnd, int msg, nint wParam, nint lParam);
+    #endif
+
+    public static int CurrentPid() {
+        #if WINDOWS
+        return PlatformProcess.WinGetCurrentProcessId();
+        #else
+        return PlatformProcess.PosixCurrentPid();
+        #endif
+    }
+
+    // 关键系统进程与自身进程保护清单（严禁一键关闭）
+    public static bool IsProtectedSystemProcess(string procName) {
+        if (procName == null || procName == "") { return true; }
+        string n = procName.Trim().ToLower();
+        int slash = n.LastIndexOf("/");
+        int back = n.LastIndexOf("\\");
+        if (back > slash) { slash = back; }
+        if (slash >= 0 && slash < n.Length - 1) { n = n.Substring(slash + 1); }
+        #if WINDOWS
+        if (n == "system" || n == "registry" || n == "idle" || n == "memory compression") { return true; }
+        if (n == "explorer.exe" || n == "svchost.exe" || n == "lsass.exe" || n == "csrss.exe"
+            || n == "wininit.exe" || n == "winlogon.exe" || n == "services.exe" || n == "smss.exe"
+            || n == "dwm.exe" || n == "audiodg.exe" || n == "fontdrvhost.exe" || n == "conhost.exe"
+            || n == "sihost.exe" || n == "ctfmon.exe" || n == "taskhostw.exe" || n == "runtimebroker.exe"
+            || n == "searchindexer.exe" || n == "searchhost.exe" || n == "startmenuexperiencehost.exe"
+            || n == "shellexperiencehost.exe" || n == "msmpeng.exe" || n == "securityhealthservice.exe"
+            || n == "securityhealthsystray.exe" || n == "spoolsv.exe" || n == "wmiprvse.exe"
+            || n == "diskbutler.exe" || n == "diskbutler_probe.exe" || n == "enginetests.exe"
+            || n == "platformtests.exe") {
+            return true;
+        }
+        return false;
+        #else
+        return PlatformProcess.PosixIsProtectedSystemProcess(n);
+        #endif
+    }
+
+    public static bool IsProcessAlive(int pid) {
+        #if WINDOWS
+        if (pid <= 4) { return true; }
+        nint proc = PlatformProcess.WinOpenProcess(0x00100000 /*SYNCHRONIZE*/, 0, pid);
+        if (proc == 0) { return false; }
+        int w = PlatformProcess.WinWaitForSingleObject(proc, 0);
+        PlatformProcess.WinCloseHandle(proc);
+        return w == 258; // WAIT_TIMEOUT -> still alive
+        #else
+        return PlatformProcess.PosixIsProcessAlive(pid);
+        #endif
+    }
+
+    // 向指定进程的所有顶层窗口发送 WM_CLOSE，让软件先正常落盘退出（避免数据库损坏）
+    public static int SendCloseRequest(int pid) {
+        int sent = 0;
+        #if WINDOWS
+        if (pid <= 4 || pid == PlatformProcess.WinGetCurrentProcessId()) { return 0; }
+        nint pidBuf = NativeMemory.Alloc(4);
+        try {
+            nint hwnd = 0;
+            for (int iter = 0; iter < 4096; iter = iter + 1) {
+                hwnd = PlatformProcess.WinFindWindowExW(0, hwnd, 0, 0);
+                if (hwnd == 0) { break; }
+                new Span<int>(pidBuf, 1)[0] = 0;
+                PlatformProcess.WinGetWindowThreadProcessId(hwnd, pidBuf);
+                int wPid = new Span<int>(pidBuf, 1)[0];
+                if (wPid == pid) {
+                    if (PlatformProcess.WinPostMessageW(hwnd, 0x0010 /*WM_CLOSE*/, 0, 0) != 0) {
+                        sent = sent + 1;
+                    }
+                }
+            }
+        } finally {
+            NativeMemory.Free(pidBuf);
+        }
+        #else
+        sent = PlatformProcess.PosixSendCloseRequest(pid);
+        #endif
+        return sent;
+    }
+
+    // 优雅关闭单个用户进程：先发 WM_CLOSE 等待正常退出，超时后按 allowForceFallback 强退后台驻留进程
+    public static bool GracefulCloseProcess(int pid, int graceMs, bool allowForceFallback) {
+        #if WINDOWS
+        if (pid <= 4 || pid == PlatformProcess.WinGetCurrentProcessId()) { return false; }
+        string exe = PlatformProcess.GetProcessExePath(pid);
+        if (exe != "" && PlatformProcess.IsProtectedSystemProcess(exe)) { return false; }
+
+        int sent = PlatformProcess.SendCloseRequest(pid);
+        int waitMs = sent > 0 ? graceMs : 400;
+        nint proc = PlatformProcess.WinOpenProcess(0x00100001 /*SYNCHRONIZE | PROCESS_TERMINATE*/, 0, pid);
+        if (proc == 0) {
+            return !PlatformProcess.IsProcessAlive(pid);
+        }
+        try {
+            int w = PlatformProcess.WinWaitForSingleObject(proc, waitMs);
+            if (w == 0) { return true; }
+            if (!allowForceFallback) { return false; }
+            if (PlatformProcess.WinTerminateProcess(proc, 1) != 0) {
+                int w2 = PlatformProcess.WinWaitForSingleObject(proc, 1500);
+                return w2 == 0;
+            }
+            return false;
+        } finally {
+            PlatformProcess.WinCloseHandle(proc);
+        }
+        #else
+        return PlatformProcess.PosixGracefulCloseProcess(pid, graceMs, allowForceFallback);
+        #endif
+    }
+
+    // 枚举当前系统运行进程（pid + 名称）
+    public static void ListRunningProcesses(List<int> pids, List<string> names) {
+        #if WINDOWS
+        nint snap = PlatformProcess.WinCreateSnapshot(2 /*TH32CS_SNAPPROCESS*/, 0);
+        if (snap == 0 || snap == (nint)(0 - 1)) { return; }
+        nint entry = NativeMemory.Alloc(568);
+        try {
+            NativeMemory.Fill(entry, 0, 568);
+            new Span<int>(entry, 2)[0] = 568;
+            bool first = true;
+            while (true) {
+                int ok = first ? PlatformProcess.WinProcess32FirstW(snap, entry) : PlatformProcess.WinProcess32NextW(snap, entry);
+                first = false;
+                if (ok == 0) { break; }
+                int pid = new Span<int>(entry, 11)[2];
+                string nm = Wide.Read(entry + 44);
+                pids.Add(pid);
+                names.Add(nm);
+            }
+        } finally {
+            NativeMemory.Free(entry);
+            PlatformProcess.WinCloseHandle(snap);
+        }
+        #else
+        PlatformProcess.PosixListRunningProcesses(pids, names);
+        #endif
+    }
+
+    public static long GetProcessMemoryBytes(int pid) {
+        #if WINDOWS
+        if (pid <= 4) { return -1; }
+        nint proc = PlatformProcess.WinOpenProcess(0x1000, 0, pid);
+        if (proc == 0) { return -1; }
+        nint counters = NativeMemory.Alloc(80);
+        long mem = -1;
+        try {
+            NativeMemory.Fill(counters, 0, 80);
+            new Span<int>(counters, 1)[0] = 80;
+            if (PlatformProcess.WinGetProcessMemoryInfo(proc, counters, 80) != 0) {
+                mem = new Span<long>(counters + 8, 9)[1];
+            }
+        } finally {
+            NativeMemory.Free(counters);
+            PlatformProcess.WinCloseHandle(proc);
+        }
+        return mem;
+        #else
+        return PlatformProcess.PosixGetProcessMemoryBytes(pid);
+        #endif
+    }
+
+    public static string GetProcessExePath(int pid) {
+        #if WINDOWS
+        if (pid <= 4) { return ""; }
+        nint proc = PlatformProcess.WinOpenProcess(0x1000, 0, pid);
+        if (proc == 0) { return ""; }
+        nint buf = NativeMemory.Alloc(1026);
+        nint sz = NativeMemory.Alloc(4);
+        string res = "";
+        try {
+            NativeMemory.Fill(buf, 0, 1026);
+            new Span<int>(sz, 1)[0] = 512;
+            if (PlatformProcess.WinQueryFullProcessImageNameW(proc, 0, buf, sz) != 0) {
+                res = Wide.Read(buf);
+            }
+        } finally {
+            NativeMemory.Free(sz);
+            NativeMemory.Free(buf);
+            PlatformProcess.WinCloseHandle(proc);
+        }
+        return res;
+        #else
+        return PlatformProcess.PosixGetProcessExePath(pid);
+        #endif
+    }
+
+    public static string KnownFolderGuid(string key) {
+        if (key == "desktop") { return "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}"; }
+        if (key == "documents") { return "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}"; }
+        if (key == "downloads") { return "{374DE290-123F-4565-9164-39C4925E467B}"; }
+        if (key == "videos") { return "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}"; }
+        if (key == "pictures") { return "{33E28130-4E1E-4676-835A-98395C3BC3BB}"; }
+        return "";
+    }
+
+    // 读取 Windows 真实 KnownFolder 路径（已重定向到 D:\ 也能准确识别）
+    public static string GetUserFolderPath(string key) {
+        #if WINDOWS
+        string guidStr = PlatformProcess.KnownFolderGuid(key);
+        if (guidStr == "") { return ""; }
+        nint wGuid = Wide.Of(guidStr);
+        nint iid = NativeMemory.Alloc(16);
+        nint pOut = NativeMemory.Alloc(8);
+        try {
+            if (PlatformProcess.WinIIDFromString(wGuid, iid) != 0) { return ""; }
+            new Span<nint>(pOut, 1)[0] = 0;
+            int hr = PlatformProcess.WinSHGetKnownFolderPath(iid, 0, 0, pOut);
+            if (hr != 0) { return ""; }
+            nint psz = new Span<nint>(pOut, 1)[0];
+            if (psz == 0) { return ""; }
+            string res = Wide.Read(psz);
+            PlatformProcess.WinCoTaskMemFree(psz);
+            return res;
+        } finally {
+            Wide.Free(wGuid);
+            NativeMemory.Free(iid);
+            NativeMemory.Free(pOut);
+        }
+        #else
+        return PlatformProcess.PosixGetUserFolderPath(key);
+        #endif
+    }
+
+    // 通过 Windows 官方 API 重定向 KnownFolder（文档/下载/桌面等）
+    public static bool SetUserFolderPath(string key, string newPath) {
+        #if WINDOWS
+        string guidStr = PlatformProcess.KnownFolderGuid(key);
+        if (guidStr == "" || newPath == null || newPath == "") { return false; }
+        nint wGuid = Wide.Of(guidStr);
+        nint wPath = Wide.Of(newPath.Replace("/", "\\"));
+        nint iid = NativeMemory.Alloc(16);
+        try {
+            if (PlatformProcess.WinIIDFromString(wGuid, iid) != 0) { return false; }
+            int hr = PlatformProcess.WinSHSetKnownFolderPath(iid, 0, 0, wPath);
+            return hr == 0;
+        } finally {
+            Wide.Free(wGuid);
+            Wide.Free(wPath);
+            NativeMemory.Free(iid);
+        }
+        #else
+        // macOS / Linux 没有等价的官方重定向：空间搬家用符号链接，原路径保持可用
+        return false;
+        #endif
+    }
+
+    // 使用 FSCTL_ENUM_USN_DATA 流式枚举 NTFS 卷（仅需 64KB 缓冲，避免整张 MFT 载入内存）。
+    // 成功时返回 true，并将记录写入 frns / parentFrns / attrsList / names。
+    // 非管理员权限时返回 false，由上层无感切换至 FindFirstFileExW 并行高速扫描。
+    public static bool TryEnumUsnRecords(
+        string driveLetter,
+        List<long> frns,
+        List<long> parentFrns,
+        List<int> attrsList,
+        List<string> names) {
+        #if WINDOWS
+        if (driveLetter == null || driveLetter.Length == 0) { return false; }
+        string letter = driveLetter.Substring(0, 1).ToUpper();
+        string volPath = "\\\\.\\" + letter + ":";
+        nint wVol = Wide.Of(volPath);
+        nint journalData = NativeMemory.Alloc(64);
+        nint enumData = NativeMemory.Alloc(24);
+        int outCap = 65536;
+        nint outBuf = NativeMemory.Alloc(outCap);
+        nint wName = NativeMemory.Alloc(1024);
+        nint bytesRet = NativeMemory.Alloc(4);
+        nint hVol = -1;
+        try {
+            // GENERIC_READ (0x80000000), FILE_SHARE_READ|WRITE|DELETE (7), OPEN_EXISTING (3)
+            hVol = PlatformProcess.WinCreateFileW(wVol, -2147483648, 7, 0, 3, 0, 0);
+            if (hVol == -1 || hVol == 0) { return false; }
+
+            // FSCTL_QUERY_USN_JOURNAL = 0x000900F4
+            NativeMemory.Fill(journalData, 0, 64);
+            long highUsn = 0x7FFFFFFFFFFFFFFFL;
+            if (PlatformProcess.WinDeviceIoControl(hVol, 0x000900F4, 0, 0, journalData, 64, bytesRet, 0) != 0) {
+                highUsn = new Span<long>(journalData + 16, 1)[0];
+            }
+
+            NativeMemory.Fill(enumData, 0, 24);
+            new Span<long>(enumData + 16, 1)[0] = highUsn;
+
+            while (true) {
+                // FSCTL_ENUM_USN_DATA = 0x000900B3
+                int ok = PlatformProcess.WinDeviceIoControl(hVol, 0x000900B3, enumData, 24, outBuf, outCap, bytesRet, 0);
+                int retBytes = new Span<int>(bytesRet, 1)[0];
+                if (ok == 0 || retBytes <= 8) { break; }
+
+                long nextStartFrn = new Span<long>(outBuf, 1)[0];
+                int offset = 8;
+                while (offset + 60 <= retBytes) {
+                    nint recPtr = outBuf + offset;
+                    int recLen = new Span<int>(recPtr, 1)[0];
+                    if (recLen < 60 || offset + recLen > retBytes) { break; }
+                    Span<byte> rb = new Span<byte>(recPtr, recLen);
+                    int majorVer = (int)rb[4] | ((int)rb[5] << 8);
+                    if (majorVer == 2) {
+                        long frn = new Span<long>(recPtr + 8, 1)[0] & 0x0000FFFFFFFFFFFFL;
+                        long pFrn = new Span<long>(recPtr + 16, 1)[0] & 0x0000FFFFFFFFFFFFL;
+                        int attrs = new Span<int>(recPtr + 52, 1)[0];
+                        int nameLen = (int)rb[56] | ((int)rb[57] << 8);
+                        int nameOff = (int)rb[58] | ((int)rb[59] << 8);
+                        if (nameLen > 0 && nameLen < 1020 && nameOff + nameLen <= recLen) {
+                            NativeMemory.Copy(wName, recPtr + nameOff, nameLen);
+                            Span<byte> wb = new Span<byte>(wName, 1024);
+                            wb[nameLen] = 0;
+                            wb[nameLen + 1] = 0;
+                            frns.Add(frn);
+                            parentFrns.Add(pFrn);
+                            attrsList.Add(attrs);
+                            names.Add(Wide.Read(wName));
+                        }
+                    }
+                    offset = offset + recLen;
+                }
+                new Span<long>(enumData, 1)[0] = nextStartFrn;
+            }
+            return frns.Count > 0;
+        } finally {
+            if (hVol != -1 && hVol != 0) { PlatformProcess.WinCloseHandle(hVol); }
+            NativeMemory.Free(bytesRet);
+            NativeMemory.Free(wName);
+            NativeMemory.Free(outBuf);
+            NativeMemory.Free(enumData);
+            NativeMemory.Free(journalData);
+            Wide.Free(wVol);
+        }
+        #else
+        return false;
+        #endif
+    }
+}

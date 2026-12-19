@@ -1,0 +1,267 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using Zan.Desktop.Management;
+using DiskButler.Platform;
+using DiskButler.Models;
+
+namespace DiskButler.Engine;
+
+// 只把数值快照发给 UI，后台枚举时界面不能读取正在追加的列表。
+public class CacheProgress {
+    public int source;
+    public int files;
+    public long bytes;
+    public bool done;
+    public int skipped;
+}
+
+internal class CacheEntry {
+    public string path;
+    public long size;
+    public long seconds;
+    public bool selected = true;
+}
+
+internal class CacheSource {
+    public List<CacheEntry> entries = new List<CacheEntry>();
+    public long bytes;
+    public long picked;
+    public int count;
+    public int skipped;
+}
+
+// 清单只接受内部白名单枚举出的文件。UI 可以改勾选，不能传入待删除的路径。
+public class CachePlan {
+    private List<CacheSource> sources = new List<CacheSource>();
+    private long cutoff;
+    private bool ready = false;
+    private long lastUpdate;
+    private Action<CacheProgress> notify;
+
+    public static int BrowserCount() {
+        #if WINDOWS
+        return 3;
+        #else
+        return 4;
+        #endif
+    }
+
+    public static int SourceCount() {
+        #if MACOS
+        return CachePlan.BrowserCount();
+        #else
+        return CachePlan.BrowserCount() + 1;
+        #endif
+    }
+
+    public static string SourceName(int source) {
+        if (source == 0) { return "Google Chrome"; }
+        if (source == 1) { return "Microsoft Edge"; }
+        if (source == 2) { return "Firefox"; }
+        if (source < CachePlan.BrowserCount()) { return "Chromium"; }
+        return "文件缩略图";
+    }
+
+    public int Count(int i) { return sources[i].entries.Count; }
+    public int SelectedCount(int i) { return sources[i].count; }
+    public long Bytes(int i) { return sources[i].bytes; }
+    public long SelectedBytes(int i) { return sources[i].picked; }
+    public int Skipped(int i) { return sources[i].skipped; }
+    public string FilePath(int i, int row) { return sources[i].entries[row].path; }
+    public long FileSize(int i, int row) { return sources[i].entries[row].size; }
+    public bool Selected(int i, int row) { return sources[i].entries[row].selected; }
+
+    public void SelectFile(int i, int row, bool value) {
+        if (!ready || i < 0 || i >= sources.Count || row < 0 || row >= Count(i)) { return; }
+        CacheSource group = sources[i];
+        CacheEntry item = group.entries[row];
+        if (item.selected == value) { return; }
+        item.selected = value;
+        group.count = group.count + (value ? 1 : -1);
+        group.picked = group.picked + (value ? item.size : -item.size);
+    }
+
+    public void SelectSource(int i, bool value) {
+        if (!ready || i < 0 || i >= sources.Count) { return; }
+        CacheSource group = sources[i];
+        for (int k = 0; k < group.entries.Count; k = k + 1) { group.entries[k].selected = value; }
+        group.count = value ? group.entries.Count : 0;
+        group.picked = value ? group.bytes : 0L;
+    }
+
+    private void Publish(int source, bool done) {
+        if (notify == null) { return; }
+        CacheProgress p = new CacheProgress();
+        p.source = source;
+        p.bytes = Bytes(source);
+        p.files = Count(source);
+        p.skipped = Skipped(source);
+        p.done = done;
+        notify(p);
+        lastUpdate = DateTime.GetCurrentUnixMilliseconds();
+    }
+
+    private static bool CacheHex(string s, int length) {
+        if (s.Length != length) { return false; }
+        for (int i = 0; i < length; i = i + 1) {
+            int c = s[i];
+            if (!(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) && !(c >= 65 && c <= 70)) { return false; }
+        }
+        return true;
+    }
+
+    private static bool CacheEntryName(string name, string kind) {
+        if (kind == "firefox") { return CachePlan.CacheHex(name, 40); }
+        if (kind == "thumb") { return name.Length == 36 && name.EndsWith(".png") && CachePlan.CacheHex(name.Substring(0,32), 32); }
+        if (kind == "explorer") {
+            return name.StartsWith("thumbcache_") && name.EndsWith(".db") && name.Length > 14
+                && CachePlan.CacheHex(name.Substring(11, name.Length - 14), name.Length - 14);
+        }
+        if (kind != "chrome") { return false; }
+        if (name.StartsWith("f_")) { return CachePlan.CacheHex(name.Substring(2), 6); }
+        return name.Length == 18 && (name.EndsWith("_0") || name.EndsWith("_1") || name.EndsWith("_s"))
+            && CachePlan.CacheHex(name.Substring(0,16), 16);
+    }
+
+    private static bool Eligible(int flags) {
+        return flags != -1 && (flags & (PlatformFs.FILE_ATTR_SYSTEM | PlatformFs.FILE_ATTR_READONLY
+            | PlatformFs.FILE_ATTR_DIRECTORY | PlatformFs.FILE_ATTR_REPARSE_POINT | PlatformFs.FILE_ATTR_DEVICE
+            | PlatformFs.FILE_ATTR_SPARSE_FILE | PlatformFs.FILE_ATTR_RECALL_ON_OPEN | PlatformFs.FILE_ATTR_RECALL_ON_DATA_ACCESS)) == 0;
+    }
+
+    private void InspectFolder(int source, string dir, string kind, CancellationToken token) {
+        if (token.IsCancellationRequested || PlatformFs.GetFileAttrs(dir) == -1) { return; }
+        CacheSource group = sources[source];
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        if (!PlatformFs.PlainPath(dir) || PlatformFs.IsMountPoint(dir) || !PlatformFs.FastListDir(dir, names, sizes, attrs, ticks)) {
+            group.skipped = group.skipped + 1;
+            return;
+        }
+        for (int k = 0; k < names.Count; k = k + 1) {
+            if (token.IsCancellationRequested) { return; }
+            if (k % 64 == 0 && DateTime.GetCurrentUnixMilliseconds() - lastUpdate >= 100L) { Publish(source, false); }
+            if (ticks[k] <= 0L || ticks[k] >= cutoff || sizes[k] <= 0L || !CachePlan.CacheEntryName(names[k], kind)) { continue; }
+            string path = PlatformPaths.Combine(dir, names[k]);
+            long seconds = ticks[k] / 10000000L - 11644473600L;
+            if (!CachePlan.Eligible(attrs[k]) || !PlatformFs.IsPlainFile(path) || File.GetSize64(path) != sizes[k]
+                || PlatformFs.ModifiedSeconds(path) != seconds) {
+                group.skipped = group.skipped + 1;
+                continue;
+            }
+            CacheEntry entry = new CacheEntry();
+            entry.path = path;
+            entry.size = sizes[k];
+            entry.seconds = seconds;
+            group.entries.Add(entry);
+            group.bytes = group.bytes + entry.size;
+        }
+    }
+
+    private void InspectSource(int source, CancellationToken token) {
+        CacheSource group = sources[source];
+        string root = "";
+        #if WINDOWS
+        string baseDir = Interop.EnvVar("LOCALAPPDATA");
+        if (!PlatformFs.PlainPath(baseDir)) { group.skipped = 1; return; }
+        if (source == 3) {
+            InspectFolder(source, baseDir + "\\Microsoft\\Windows\\Explorer", "explorer", token);
+            return;
+        }
+        string[] locations = new string[] { "\\Google\\Chrome\\User Data", "\\Microsoft\\Edge\\User Data", "\\Mozilla\\Firefox\\Profiles" };
+        root = baseDir + locations[source];
+        #else
+        string home = PlatformPaths.HomeDir();
+        if (!PlatformFs.PlainPath(home)) { group.skipped = 1; return; }
+        #if MACOS
+        string[] locations = new string[] { "/Google/Chrome", "/Microsoft Edge", "/Firefox/Profiles", "/Chromium" };
+        root = home + "/Library/Caches" + locations[source];
+        #else
+        if (source == 4) {
+            string[] sizes = new string[] { "normal", "large", "x-large", "xx-large" };
+            for (int k = 0; k < sizes.Length; k = k + 1) {
+                InspectFolder(source, home + "/.cache/thumbnails/" + sizes[k], "thumb", token);
+            }
+            return;
+        }
+        string[] locations = new string[] { "/google-chrome", "/microsoft-edge", "/mozilla/firefox", "/chromium" };
+        root = home + "/.cache" + locations[source];
+        #endif
+        #endif
+        if (!Directory.Exists(root)) { return; }
+        if (!PlatformFs.PlainPath(root) || PlatformFs.IsMountPoint(root)) { group.skipped = 1; return; }
+        List<string> profiles = Directory.GetDirectories(root);
+        for (int j = 0; j < profiles.Count && !token.IsCancellationRequested; j = j + 1) {
+            string name = profiles[j];
+            if (name == "" || name == "." || name == ".." || name.Contains("/") || name.Contains("\\")) { continue; }
+            string profile = PlatformPaths.Combine(root, name);
+            if (source == 2) {
+                InspectFolder(source, PlatformPaths.Combine(PlatformPaths.Combine(profile, "cache2"), "entries"), "firefox", token);
+            } else if (name == "Default" || name.StartsWith("Profile ") || name == "Guest Profile") {
+                string folder = PlatformPaths.Combine(profile, "Cache");
+                InspectFolder(source, PlatformPaths.Combine(folder, "Cache_Data"), "chrome", token);
+                InspectFolder(source, folder, "chrome", token);
+            }
+        }
+    }
+
+    public static CachePlan Scan(CancellationToken token, Action<CacheProgress> progress) {
+        CachePlan plan = new CachePlan();
+        plan.notify = progress;
+        plan.cutoff = PlatformFs.CurrentFileTimeTicks() - 7L * CleanupEngine.ONE_DAY_FILETIME_TICKS;
+        for (int i = 0; i < CachePlan.SourceCount(); i = i + 1) { plan.sources.Add(new CacheSource()); }
+        for (int i = 0; i < CachePlan.SourceCount(); i = i + 1) {
+            if (token == null || token.IsCancellationRequested) { break; }
+            plan.Publish(i, false);
+            try { plan.InspectSource(i, token); }
+            catch (Exception) { plan.sources[i].skipped = plan.sources[i].skipped + 1; }
+            if (token.IsCancellationRequested) { break; }
+            plan.Publish(i, true);
+        }
+        plan.notify = null;
+        plan.ready = token != null && !token.IsCancellationRequested;
+        for (int i = 0; i < plan.sources.Count; i = i + 1) { plan.SelectSource(i, true); }
+        return plan;
+    }
+
+    // 确认只消费一次。清理不重新枚举目录，新增、变动、未勾选的文件都不进入删除操作。
+    public CleanupReport Apply(CancellationToken token, Action<CacheProgress> progress) {
+        CleanupReport report = new CleanupReport();
+        if (!ready || token == null || token.IsCancellationRequested) { return report; }
+        ready = false;
+        int processed = 0;
+        for (int i = 0; i < sources.Count; i = i + 1) {
+            CacheSource group = sources[i];
+            if (group.count == 0) { continue; }
+            long last = 0L;
+            for (int k = 0; k < group.entries.Count; k = k + 1) {
+                if (token.IsCancellationRequested) { return report; }
+                CacheEntry entry = group.entries[k];
+                if (!entry.selected) { continue; }
+                if (progress != null && (k == 0 || DateTime.GetCurrentUnixMilliseconds() - last >= 100L)) {
+                    CacheProgress p = new CacheProgress();
+                    p.source = i;
+                    p.files = processed;
+                    p.bytes = report.freedBytes;
+                    progress(p);
+                    last = DateTime.GetCurrentUnixMilliseconds();
+                }
+                processed = processed + 1;
+                string path = entry.path;
+                try {
+                    if (CachePlan.Eligible(PlatformFs.GetFileAttrs(path)) && PlatformFs.IsPlainFile(path)
+                        && File.GetSize64(path) == entry.size && PlatformFs.ModifiedSeconds(path) == entry.seconds
+                        && !token.IsCancellationRequested && PlatformFs.DeletePlainFile(path)) {
+                        report.deletedFiles = report.deletedFiles + 1;
+                        report.freedBytes = report.freedBytes + entry.size;
+                    } else { report.skippedFiles = report.skippedFiles + 1; }
+                } catch (Exception) { report.skippedFiles = report.skippedFiles + 1; }
+            }
+        }
+        return report;
+    }
+}

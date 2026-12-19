@@ -1,0 +1,135 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+#if !WINDOWS
+
+// MigrationEngine 的 macOS / Linux 实现。
+// 这两个系统没有 KnownFolder 重定向和用户环境变量策略，搬家一律是“复制到另一个卷 + 原位置留符号链接”，
+// 所以候选目录只列“原路径换成符号链接后程序照常工作”的；浏览器配置、沙盒应用容器
+// （~/Library/Containers、Flatpak、Snap）链接过去会被程序或沙盒拒绝，不列。
+public partial class MigrationEngine {
+
+    private static void DiscoverPosixCandidates(List<MigrationCandidate> list) {
+        string home = PlatformPaths.HomeDir();
+        string linkNote = "搬家后原位置保留为符号链接，程序照常按原路径访问";
+
+        MigrationEngine.AddDirCandidate(list, "env-ollama", "Ollama 大模型权重 (.ollama)",
+            home + "/.ollama/models", "junction", "", "ollama",
+            "迁移数十 GB 本地大模型；" + linkNote);
+        MigrationEngine.AddDirCandidate(list, "env-hf", "HuggingFace 模型缓存",
+            home + "/.cache/huggingface", "junction", "", "python",
+            "迁移 AI 模型权重；" + linkNote);
+        MigrationEngine.AddDirCandidate(list, "env-gradle", "Gradle 构建缓存 (.gradle)",
+            home + "/.gradle", "junction", "", "java",
+            "迁移 Gradle 下载的发行版与依赖缓存；" + linkNote);
+        MigrationEngine.AddDirCandidate(list, "env-cargo", "Rust Cargo 下载缓存 (.cargo/registry)",
+            home + "/.cargo/registry", "junction", "", "cargo",
+            "迁移 Rust 依赖源码与编译缓存；" + linkNote);
+        MigrationEngine.AddDirCandidate(list, "env-maven", "Maven 本地仓库 (.m2)",
+            home + "/.m2/repository", "junction", "", "java",
+            "迁移 Maven 下载的依赖包；" + linkNote);
+        MigrationEngine.AddDirCandidate(list, "vscode-ext", "VS Code 插件目录",
+            home + "/.vscode/extensions", "junction", "", "code",
+            "迁移编辑器扩展包；" + linkNote);
+
+        // 微信 / QQ 的 Linux 版把数据放在“文档”目录下，与 Windows 版相同；macOS 版在沙盒容器里，不提供
+        #if !MACOS
+        string docs = PlatformProcess.GetUserFolderPath("documents");
+        if (docs != "") {
+            MigrationEngine.AddDirCandidate(list, "xwechat-files", "微信数据 (xwechat_files)",
+                docs + "/xwechat_files", "junction", "", "weixin",
+                "迁移微信 4.x 聊天与媒体目录；" + linkNote);
+            MigrationEngine.AddDirCandidate(list, "wechat-files", "微信聊天记录 (WeChat Files)",
+                docs + "/WeChat Files", "junction", "", "wechat",
+                "迁移微信历史消息、图片与文件；" + linkNote);
+            MigrationEngine.AddDirCandidate(list, "qq-files", "QQ 聊天记录 (Tencent Files)",
+                docs + "/Tencent Files", "junction", "", "qq",
+                "迁移 QQ 历史聊天与接收文件；" + linkNote);
+        }
+        #endif
+    }
+
+    // 源目录黑名单：卷根、挂载点、顶层系统目录、整个主目录，
+    // 以及主目录下与登录、密钥、应用沙盒直接相关的目录（换成符号链接会破坏权限或沙盒）
+    private static string PosixBlockedSourceReason(string s) {
+        if (PlatformPaths.IsRoot(s)) { return "禁止迁移整个卷的根目录"; }
+        if (!Directory.Exists(s)) { return "源目录不存在：" + s; }
+        if (PlatformFs.IsMountPoint(s)) { return "该目录本身是另一个卷的挂载点，无需搬家"; }
+        int attrs = PlatformFs.GetFileAttrs(s);
+        if (attrs != -1 && (attrs & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) {
+            return "源目录本身已经是符号链接，无需重复迁移";
+        }
+        if (LargeFileEngine.IsProtectedSystemPath(s) || s.Substring(1).IndexOf("/") < 0) {
+            return "出于系统安全考虑，禁止迁移系统目录（请选择用户目录下的具体软件目录）";
+        }
+        string homeLower = PlatformPaths.TrimDir(PlatformPaths.HomeDir()).ToLower();
+        string lower = s.ToLower();
+        if (lower == homeLower) { return "禁止迁移整个用户主目录，请选择其中具体的目录"; }
+        if (!lower.StartsWith(homeLower + "/")) { return ""; }
+        string rel = lower.Substring(homeLower.Length + 1);
+        string[] blocked = new string[] {
+            ".ssh", ".gnupg", ".pki", ".aws", ".config", ".local", ".cache", ".docker", "snap", ".var",
+            "library", "library/containers", "library/application support", "library/preferences",
+            "library/keychains", "library/accounts"
+        };
+        for (int i = 0; i < blocked.Length; i = i + 1) {
+            if (rel == blocked[i] || (i < 4 && rel.StartsWith(blocked[i] + "/"))) {
+                return "该目录关系到登录、密钥或应用沙盒，改成符号链接会出问题，请选择其下具体软件的子目录";
+            }
+        }
+        return "";
+    }
+
+    // 目录内的符号链接（指向目录的、悬空的、相对路径的）按链接文本原样重建到目标。
+    // 别的卷的挂载点在枚举时也带重解析点位，但它不是符号链接（读不出链接文本），自然跳过。
+    private static bool ReplayLinks(string srcDir, string dstDir) {
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        if (!PlatformFs.FastListDir(srcDir, names, sizes, attrs, ticks)) { return false; }
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string sPath = PlatformPaths.Combine(srcDir, names[i]);
+            string dPath = PlatformPaths.Combine(dstDir, names[i]);
+            if ((attrs[i] & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) {
+                string text = PlatformFs.GetLinkTarget(sPath);
+                if (text == "") { return false; }
+                // 上次中断时可能已经建好同一个链接：内容一致就沿用，不一致视为冲突
+                if (PlatformFs.GetFileAttrs(dPath) != -1) {
+                    if (PlatformFs.GetLinkTarget(dPath) == text) { continue; }
+                    return false;
+                }
+                if (!PlatformFs.CreateRawLink(dPath, text)) { return false; }
+            } else if ((attrs[i] & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                if (!MigrationEngine.ReplayLinks(sPath, dPath)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    // 目录权限与目录内的符号链接。必须在文件全部写完之后调用：
+    // 先把目录改成只读的话，里面的文件就写不进去了。
+    // 目录权限尽力而为（目标卷存不了也不算失败）；符号链接重建不了才算失败。
+    private static bool CopyPosixTreeExtras(string src, string dst, List<string> relDirs) {
+        PlatformFs.CopyPermissions(src, dst);
+        for (int i = 0; i < relDirs.Count; i = i + 1) {
+            string rel = relDirs[i];
+            PlatformFs.CopyPermissions(PlatformPaths.Combine(src, rel), PlatformPaths.Combine(dst, rel));
+        }
+        return MigrationEngine.ReplayLinks(src, dst);
+    }
+
+    // 目标卷存不下权限位时（FAT / exFAT 移动盘常见）给用户的一句说明；能存则返回空串
+    private static string MetaNote(string src, string dst) {
+        if (PlatformFs.CopyPermissions(src, dst)) { return ""; }
+        return "（目标" + PlatformPaths.VolumeWord() + "的文件系统不支持保存权限位，文件按该"
+            + PlatformPaths.VolumeWord() + "的默认权限存放）";
+    }
+}
+
+#endif

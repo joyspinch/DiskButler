@@ -1,0 +1,472 @@
+using System;
+using System.Collections.Generic;
+
+namespace DiskButler.Models;
+
+// 扫描节点分类
+public enum NodeCategory {
+    System = 0,
+    Software = 1,
+    Cache = 2,
+    Personal = 3,
+    SystemFile = 4,
+    Other = 5
+}
+
+// 清理/操作安全等级
+public enum SafetyLevel {
+    Safe = 0,
+    Caution = 1,
+    Keep = 2
+}
+
+// 知识库命中结果
+public class KnowledgeHit {
+    public NodeCategory category;
+    public SafetyLevel safety;
+    public string friendlyName;
+    public string description;
+
+    public KnowledgeHit() {
+        this.category = NodeCategory.Other;
+        this.safety = SafetyLevel.Keep;
+        this.friendlyName = "";
+        this.description = "";
+    }
+}
+
+// 磁盘树节点（保留精确字节数，用于透视、下钻与缓存）
+public class ScanNode {
+    public string name;
+    public string path;
+    public long size;
+    public bool isDir;
+    public bool isReparse;
+    public bool hasChildren;
+    public int fileCount;
+    public NodeCategory category;
+    public SafetyLevel safety;
+    public string friendlyName;
+    public string description;
+    public List<ScanNode> children;
+
+    public ScanNode() {
+        this.name = "";
+        this.path = "";
+        this.size = 0;
+        this.isDir = false;
+        this.isReparse = false;
+        this.hasChildren = false;
+        this.fileCount = 0;
+        this.category = NodeCategory.Other;
+        this.safety = SafetyLevel.Keep;
+        this.friendlyName = "";
+        this.description = "";
+        this.children = new List<ScanNode>();
+    }
+}
+
+// 扫描进度快照
+public class ScanProgress {
+    public int filesScanned;
+    public long bytesScanned;
+    public string currentPath;
+    public string phase;
+    public bool done;
+
+    public ScanProgress() {
+        this.filesScanned = 0;
+        this.bytesScanned = 0;
+        this.currentPath = "";
+        this.phase = "";
+        this.done = false;
+    }
+}
+
+// 6 大空间分类聚合统计（用于顶部 6 色堆叠占用条与图例）
+public class CategoryBreakdown {
+    public long systemBytes;
+    public long softwareBytes;
+    public long cacheBytes;
+    public long personalBytes;
+    public long systemFileBytes;
+    public long otherBytes;
+    public long totalBytes;
+
+    public CategoryBreakdown() {
+        this.systemBytes = 0;
+        this.softwareBytes = 0;
+        this.cacheBytes = 0;
+        this.personalBytes = 0;
+        this.systemFileBytes = 0;
+        this.otherBytes = 0;
+        this.totalBytes = 0;
+    }
+}
+
+// 带缓存时间戳的扫描结果
+public class CachedScanResult {
+    public ScanNode root;
+    public long savedAtSec;
+
+    public CachedScanResult() {
+        this.root = null;
+        this.savedAtSec = 0;
+    }
+}
+
+// 文件占用进程信息（来自 Windows Restart Manager）
+public class LockHolder {
+    public int pid;
+    public string appName;
+    public string serviceName;
+
+    public LockHolder() {
+        this.pid = 0;
+        this.appName = "";
+        this.serviceName = "";
+    }
+}
+
+// 清理项分类：junk（垃圾）/ cache（缓存）/ data（数据）/ system（系统专项）
+public class CleanupItem {
+    public string id;
+    public string name;
+    public string group;
+    public string kind;
+    public SafetyLevel safety;
+    public long size;
+    public int fileCount;
+    public bool defaultChecked;
+    public bool checkedItem;
+    public bool moveToRecycleBin;
+    public int minAgeDays;
+    public string description;
+    public string targetPath;
+    public bool needAdmin;
+    public bool directFilesOnly;
+    public string namePrefixFilter;
+    public List<string> paths;
+    public List<LockHolder> lockers;
+
+    public CleanupItem() {
+        this.id = "";
+        this.name = "";
+        this.group = "";
+        this.kind = "junk";
+        this.safety = SafetyLevel.Safe;
+        this.size = 0;
+        this.fileCount = 0;
+        this.defaultChecked = false;
+        this.checkedItem = false;
+        this.moveToRecycleBin = false;
+        this.minAgeDays = 0;
+        this.description = "";
+        this.targetPath = "";
+        this.needAdmin = false;
+        this.directFilesOnly = false;
+        this.namePrefixFilter = "";
+        this.paths = new List<string>();
+        this.lockers = new List<LockHolder>();
+    }
+}
+
+// 清理结果汇总
+public class CleanupReport {
+    public long freedBytes;
+    public int deletedFiles;
+    public int recycledFiles;
+    public long recycledBytes;
+    public int skippedFiles;
+    public int delayedRebootFiles;
+    public List<string> errors;
+    public List<LockHolder> lockers;
+
+    public CleanupReport() {
+        this.freedBytes = 0;
+        this.deletedFiles = 0;
+        this.skippedFiles = 0;
+        this.delayedRebootFiles = 0;
+        this.errors = new List<string>();
+        this.lockers = new List<LockHolder>();
+    }
+}
+
+// DISM / 系统专项状态
+public class SystemSpecialStatus {
+    public bool isAdmin;
+    public bool hiberEnabled;
+    public long hiberSizeBytes;
+    public long winsxsReclaimableBytes;
+    public bool winsxsRecommended;
+    public long winTempBytes;
+    public long updateCacheBytes;
+    public bool updatePending;
+    public int oldDriverCount;
+    public long oldDriverBytes;
+    public int vhdxCount;
+    public long vhdxTotalBytes;
+    public string summary;
+
+    public SystemSpecialStatus() {
+        this.isAdmin = false;
+        this.hiberEnabled = false;
+        this.hiberSizeBytes = 0;
+        this.winsxsReclaimableBytes = 0;
+        this.winsxsRecommended = false;
+        this.winTempBytes = 0;
+        this.updateCacheBytes = 0;
+        this.updatePending = false;
+        this.oldDriverCount = 0;
+        this.oldDriverBytes = 0;
+        this.vhdxCount = 0;
+        this.vhdxTotalBytes = 0;
+        this.summary = "";
+    }
+}
+
+// 重复/大文件条目
+public class DuplicateGroup {
+    public string hash;
+    public long unitSize;
+    public long reclaimableBytes;
+    public List<string> files;
+
+    public DuplicateGroup() {
+        this.hash = "";
+        this.unitSize = 0;
+        this.reclaimableBytes = 0;
+        this.files = new List<string>();
+    }
+}
+
+// 推荐迁移目标
+public class MigrationCandidate {
+    public string id;
+    public string name;
+    public string sourcePath;
+    public string strategy;   // "junction" | "known_folder" | "env_var"
+    public string envKey;
+    public string processHint;
+    public long sizeBytes;
+    public bool exists;
+    public bool alreadyMigrated;
+    public string note;
+
+    public MigrationCandidate() {
+        this.id = "";
+        this.name = "";
+        this.sourcePath = "";
+        this.strategy = "junction";
+        this.envKey = "";
+        this.processHint = "";
+        this.sizeBytes = 0;
+        this.exists = false;
+        this.alreadyMigrated = false;
+        this.note = "";
+    }
+}
+
+// 迁移预检计划
+public class MigrationPlan {
+    public bool ok;
+    public string reason;
+    public string sourcePath;
+    public string targetPath;
+    public string strategy;
+    public long sourceBytes;
+    public long targetFreeBytes;
+    public int fileCount;
+    public int sparseFileCount;
+    public bool hasCloudPlaceholder;
+    public bool canAutoClose;
+    public List<string> runningProcesses;
+    public List<int> runningProcessPids;
+
+    public MigrationPlan() {
+        this.ok = false;
+        this.reason = "";
+        this.sourcePath = "";
+        this.targetPath = "";
+        this.strategy = "junction";
+        this.sourceBytes = 0;
+        this.targetFreeBytes = 0;
+        this.fileCount = 0;
+        this.sparseFileCount = 0;
+        this.hasCloudPlaceholder = false;
+        this.canAutoClose = false;
+        this.runningProcesses = new List<string>();
+        this.runningProcessPids = new List<int>();
+    }
+}
+
+// 一键关闭占用进程结果
+public class ProcessCloseReport {
+    public int closedCount;
+    public int failedCount;
+    public int skippedProtectedCount;
+    public string message;
+
+    public ProcessCloseReport() {
+        this.closedCount = 0;
+        this.failedCount = 0;
+        this.skippedProtectedCount = 0;
+        this.message = "";
+    }
+}
+
+// 迁移台账条目（用于健康巡检与一键迁回）
+public class MigrationRecord {
+    public string id;
+    public string name;
+    public string sourcePath;
+    public string targetPath;
+    public string strategy;
+    public string envKey;
+    public long bytesMoved;
+    public string migratedAt;
+    public string health; // "healthy" | "broken_target" | "missing_link" | "env_changed"
+
+    public MigrationRecord() {
+        this.id = "";
+        this.name = "";
+        this.sourcePath = "";
+        this.targetPath = "";
+        this.strategy = "junction";
+        this.envKey = "";
+        this.bytesMoved = 0;
+        this.migratedAt = "";
+        this.health = "healthy";
+    }
+}
+
+// 迁移执行结果
+public class MigrationReport {
+    public bool ok;
+    public string message;
+    public long bytesMoved;
+    public int filesVerified;
+    public int tempLeftoverFiles;
+    public string tempLeftoverPath;
+
+    public MigrationReport() {
+        this.ok = false;
+        this.message = "";
+        this.bytesMoved = 0;
+        this.filesVerified = 0;
+        this.tempLeftoverFiles = 0;
+        this.tempLeftoverPath = "";
+    }
+}
+
+// 启动项（注册表 Run + 启动目录 + TaskScheduler）
+public class StartupAuditItem {
+    public string id;
+    public string name;
+    public string command;
+    public string sourceKind; // "hkcu_run" | "hklm_run" | "user_folder" | "common_folder" | "task_scheduler"
+    public string impact;
+    public string adviceLevel;  // "keep" | "disable" | "optional"
+    public string adviceBadge;  // "建议保留" | "建议暂停" | "按需自启"
+    public string adviceReason; // 小白白话说明
+    public bool enabled;
+    public bool canToggle;
+    public bool canDelete;
+
+    public StartupAuditItem() {
+        this.id = "";
+        this.name = "";
+        this.command = "";
+        this.sourceKind = "";
+        this.impact = "";
+        this.adviceLevel = "optional";
+        this.adviceBadge = "按需自启";
+        this.adviceReason = "";
+        this.enabled = true;
+        this.canToggle = true;
+        this.canDelete = true;
+    }
+}
+
+// 进程内存分组
+public class ProcessMemoryItem {
+    public string name;
+    public string friendlyName;
+    public string kind; // "system" | "closable" | "unknown"
+    public int instanceCount;
+    public long memoryBytes;
+    public string exePath;
+
+    public ProcessMemoryItem() {
+        this.name = "";
+        this.friendlyName = "";
+        this.kind = "unknown";
+        this.instanceCount = 0;
+        this.memoryBytes = 0;
+        this.exePath = "";
+    }
+}
+
+// 虚拟内存体检结果
+public class PagefileReport {
+    public bool autoManaged;
+    public string configuredText;
+    public string activeText;
+    public long activeTotalMb;
+    public List<string> issues;
+
+    public PagefileReport() {
+        this.autoManaged = true;
+        this.configuredText = "";
+        this.activeText = "";
+        this.activeTotalMb = 0;
+        this.issues = new List<string>();
+    }
+}
+
+// 大文件专清条目（带小白友好红绿灯指引与防误删保护）
+public class LargeFileItem {
+    public string path;
+    public string name;
+    public string ext;
+    public string category;     // "installer" | "video" | "archive" | "image_model" | "document" | "other"
+    public string categoryLabel;
+    public long modifiedSeconds;
+    public long sizeBytes;
+    public int ageDays;
+    public string adviceLevel;  // "safe_recycle" | "move_d" | "protected"
+    public string badgeText;
+    public string adviceText;
+    public bool protectedFile;
+
+    public LargeFileItem() {
+        this.path = "";
+        this.name = "";
+        this.ext = "";
+        this.category = "other";
+        this.categoryLabel = "其他大文件";
+        this.sizeBytes = 0;
+        this.ageDays = 0;
+        this.adviceLevel = "move_d";
+        this.badgeText = "确认后再处理";
+        this.adviceText = "";
+        this.protectedFile = false;
+    }
+}
+
+// 大文件安全处置结果（移入回收站 / 无损移到 D 盘）
+public class LargeFileActionReport {
+    public int processedCount;
+    public int skippedCount;
+    public long totalBytes;
+    public string message;
+    public List<string> errors;
+
+    public LargeFileActionReport() {
+        this.processedCount = 0;
+        this.skippedCount = 0;
+        this.totalBytes = 0;
+        this.message = "";
+        this.errors = new List<string>();
+    }
+}

@@ -1,0 +1,556 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+// 扫描大文件并提供回收、分类和跨盘移动。跨盘复制后核对内容再删除原文件。
+// Windows 由系统处理回收，系统无法回收时用户可取消永久删除提示。
+public class LargeFileEngine {
+    public const int MAX_RESULTS = 150;
+    public const int WORKER_THREADS = 8;
+
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "FindFirstFileExW")]
+    private static extern nint WinFindFirstFileExW(
+        nint lpFileName, int fInfoLevelId, nint lpFindFileData,
+        int fSearchOp, nint lpSearchFilter, int dwAdditionalFlags);
+
+    [DllImport("kernel32", EntryPoint = "FindNextFileW")]
+    private static extern int WinFindNextFileW(nint hFindFile, nint lpFindFileData);
+
+    [DllImport("kernel32", EntryPoint = "FindClose")]
+    private static extern int WinFindClose(nint hFindFile);
+    #endif
+
+    // 系统核心保护路径（绝不允许大文件扫描/删除/移动触碰）
+    public static bool IsProtectedSystemPath(string path) {
+        if (path == null || path == "") { return true; }
+        #if WINDOWS
+        string u = path.Replace("/", "\\").ToUpper();
+        // 其他卷上的系统目录和回收站同样不能当成个人文件。
+        if (u.Length >= 3 && u[1] == ':') { u = "C:" + u.Substring(2); }
+        if (u.StartsWith("C:\\WINDOWS\\") || u == "C:\\WINDOWS") { return true; }
+        if (u.StartsWith("C:\\PROGRAM FILES\\") || u == "C:\\PROGRAM FILES") { return true; }
+        if (u.StartsWith("C:\\PROGRAM FILES (X86)\\") || u == "C:\\PROGRAM FILES (X86)") { return true; }
+        if (u.StartsWith("C:\\PROGRAMDATA\\MICROSOFT\\")) { return true; }
+        if (u.StartsWith("C:\\$RECYCLE.BIN") || u.StartsWith("C:\\SYSTEM VOLUME INFORMATION") || u.StartsWith("C:\\RECOVERY")) { return true; }
+        if (u == "C:\\HIBERFIL.SYS" || u == "C:\\PAGEFILE.SYS" || u == "C:\\SWAPFILE.SYS" || u == "C:\\BOOTMGR") { return true; }
+        return false;
+        #else
+        // macOS / Linux：系统目录一律保护——内核与引导、系统程序与库、配置、软件数据与容器、
+        // 打包格式的只读视图，以及 macOS 的系统卷和应用本体。用户主目录与临时目录不在保护范围内。
+        string p = path.ToLower();
+        if (p.Contains("/.trash/") || p.Contains("/.trashes/") || p.Contains("/.trash-") || p.Contains("/share/trash/")) { return true; }
+        if (p == "/" || p == "/volumes" || p.StartsWith("//")) { return true; }
+        string[] protectedDirs = new string[19];
+        protectedDirs[0] = "/bin";
+        protectedDirs[1] = "/sbin";
+        protectedDirs[2] = "/lib";
+        protectedDirs[3] = "/lib64";
+        protectedDirs[4] = "/usr";
+        protectedDirs[5] = "/etc";
+        protectedDirs[6] = "/boot";
+        protectedDirs[7] = "/proc";
+        protectedDirs[8] = "/sys";
+        protectedDirs[9] = "/dev";
+        protectedDirs[10] = "/run";
+        protectedDirs[11] = "/var";
+        protectedDirs[12] = "/opt";
+        protectedDirs[13] = "/snap";
+        protectedDirs[14] = "/system";
+        protectedDirs[15] = "/library";
+        protectedDirs[16] = "/applications";
+        protectedDirs[17] = "/private/var";
+        protectedDirs[18] = "/private/etc";
+        for (int i = 0; i < protectedDirs.Length; i = i + 1) {
+            string d = protectedDirs[i];
+            if (p == d || p.StartsWith(d + "/")) { return true; }
+        }
+        return false;
+        #endif
+    }
+
+    // 根据扩展名与路径为大文件生成小白红绿灯指引
+    public static LargeFileItem ClassifyLargeFile(string fullPath, string fileName, long sizeBytes, long writeTicks, long nowTicks) {
+        LargeFileItem item = new LargeFileItem();
+        item.path = fullPath;
+        item.name = fileName;
+        item.sizeBytes = sizeBytes;
+        item.modifiedSeconds = writeTicks > 0L ? writeTicks / 10000000L - 11644473600L : 0L;
+        if (nowTicks > writeTicks && writeTicks > 0L) {
+            item.ageDays = (int)((nowTicks - writeTicks) / CleanupEngine.ONE_DAY_FILETIME_TICKS);
+        }
+
+        string lower = fileName.ToLower();
+        int dot = lower.LastIndexOf(".");
+        string ext = dot >= 0 ? lower.Substring(dot) : "";
+        item.ext = ext;
+
+        if (LargeFileEngine.IsProtectedSystemPath(fullPath)) {
+            item.category = "other";
+            item.categoryLabel = "系统核心";
+            item.adviceLevel = "protected";
+            item.badgeText = "系统锁定勿删";
+            item.adviceText = "系统核心文件已锁定保护，禁止删除。";
+            item.protectedFile = true;
+            return item;
+        }
+
+        if ((ext == ".exe" && (lower.Contains("setup") || lower.Contains("install"))) || ext == ".dmg" || ext == ".pkg" || ext == ".deb" || ext == ".rpm" || ext == ".msi" || ext == ".msix" || ext == ".iso" || ext == ".apk" || ext == ".cab") {
+            item.category = "installer";
+            item.categoryLabel = "安装包/镜像";
+            item.adviceLevel = "safe_recycle";
+            item.badgeText = "可进回收站";
+            item.adviceText = "请确认已安装，并且不再需要离线安装包。";
+            item.protectedFile = false;
+            return item;
+        }
+        if (ext == ".mp4" || ext == ".mkv" || ext == ".avi" || ext == ".mov" || ext == ".wmv" || ext == ".flv" || ext == ".ts" || ext == ".webm" || ext == ".m4v") {
+            item.category = "video";
+            item.categoryLabel = "视频影音";
+            item.adviceLevel = "move_d";
+            item.badgeText = "建议移到" + PlatformPaths.OtherVolumeLabel();
+            item.adviceText = "视频资料直接删会丢，建议无损移到" + PlatformPaths.OtherVolumeLabel() + "。";
+            item.protectedFile = false;
+            return item;
+        }
+        if (ext == ".zip" || ext == ".rar" || ext == ".7z" || ext == ".tar" || ext == ".gz" || ext == ".xz" || ext == ".tgz") {
+            item.category = "archive";
+            item.categoryLabel = "压缩包";
+            item.adviceLevel = "move_d";
+            item.badgeText = "建议移到" + PlatformPaths.OtherVolumeLabel();
+            item.adviceText = "压缩包请先点定位核对，或移到" + PlatformPaths.OtherVolumeLabel() + "。";
+            item.protectedFile = false;
+            return item;
+        }
+        if (ext == ".vhdx" || ext == ".vhd" || ext == ".vmdk" || ext == ".vdi" || ext == ".gguf" || ext == ".safetensors" || ext == ".ckpt" || ext == ".onnx" || ext == ".pt") {
+            item.category = "image_model";
+            item.categoryLabel = "虚拟盘/AI模型";
+            item.adviceLevel = "protected";
+            item.badgeText = "镜像模型勿删";
+            item.adviceText = "虚拟盘/AI模型勿直接删，请走空间搬家。";
+            item.protectedFile = true;
+            return item;
+        }
+        if (ext == ".bak" || ext == ".old" || ext == ".psd" || ext == ".prproj" || ext == ".aep" || ext == ".pdf" || ext == ".pptx" || ext == ".docx" || ext == ".xlsx" || ext == ".pst" || ext == ".ost" || ext == ".db" || ext == ".sqlite") {
+            item.category = "document";
+            item.categoryLabel = "重要文档/数据";
+            item.adviceLevel = "protected";
+            item.badgeText = "重要资料勿删";
+            item.adviceText = "重要文档/数据库已保护，建议移到" + PlatformPaths.OtherVolumeLabel() + "。";
+            item.protectedFile = true;
+            return item;
+        }
+        if (ext == ".tmp" || ext == ".dmp" || ext == ".log") {
+            item.category = "installer";
+            item.categoryLabel = "临时/日志大文件";
+            item.adviceLevel = "safe_recycle";
+            item.badgeText = "可进回收站";
+            item.adviceText = "请先关闭相关程序，确认不再需要这些日志。";
+            item.protectedFile = false;
+            return item;
+        }
+
+        item.category = "other";
+        item.categoryLabel = "其他大文件";
+        item.adviceLevel = "move_d";
+        item.badgeText = "确认后再处理";
+        item.adviceText = "大体积文件，建议先点定位确认再处理。";
+        item.protectedFile = false;
+        return item;
+    }
+
+    // 8 核并行扫描大文件（自动跳过系统核心目录，仅对 >= minBytes 的文件解码名称）
+    public static List<LargeFileItem> ScanLargeFiles(
+        string rootPath,
+        long minBytes,
+        CancellationToken token,
+        Action<int, long> onProgress) {
+        List<LargeFileItem> results = new List<LargeFileItem>();
+        if (rootPath == null || rootPath == "") { return results; }
+        string clean = PlatformPaths.Native(rootPath);
+        if (clean.EndsWith(PlatformPaths.Separator()) && !PlatformPaths.IsRoot(clean)) {
+            clean = clean.Substring(0, clean.Length - PlatformPaths.Separator().Length);
+        }
+        if (LargeFileEngine.IsProtectedSystemPath(clean) || (!PlatformPaths.IsRoot(clean) && !PlatformFs.PlainPath(clean))) { return results; }
+
+        long nowTicks = PlatformFs.CurrentFileTimeTicks();
+        List<string> seeds = new List<string>();
+        List<LargeFileItem> directHits = new List<LargeFileItem>();
+
+        // 展开前两层目录形成并行任务队列
+        LargeFileEngine.ExpandSeedDirs(clean, minBytes, nowTicks, 0, 2, seeds, directHits);
+
+        object sync = new object();
+        for (int i = 0; i < directHits.Count; i = i + 1) { results.Add(directHits[i]); }
+
+        int totalSeeds = seeds.Count;
+        if (totalSeeds > 0) {
+            int workers = totalSeeds < LargeFileEngine.WORKER_THREADS ? totalSeeds : LargeFileEngine.WORKER_THREADS;
+            int[] q = new int[2];
+            q[0] = 0;
+            q[1] = workers;
+            long[] stats = new long[3]; // [0]=scannedFiles, [1]=foundBytes, [2]=lastReportMs
+            stats[2] = DateTime.GetCurrentUnixMilliseconds();
+
+            for (int w = 0; w < workers; w = w + 1) {
+                Thread.Start(() => {
+                    List<LargeFileItem> localHits = new List<LargeFileItem>();
+                    nint findData = NativeMemory.Alloc(592);
+                    try {
+                        while (true) {
+                            int idx = -1;
+                            lock (sync) {
+                                if (q[0] < totalSeeds) {
+                                    idx = q[0];
+                                    q[0] = q[0] + 1;
+                                }
+                            }
+                            if (idx < 0) { break; }
+                            if (token != null && token.IsCancellationRequested) { break; }
+                            long scanned = LargeFileEngine.ScanSubtreeForLarge(
+                                seeds[idx], minBytes, nowTicks, token, findData, localHits);
+                            if (onProgress != null) {
+                                int hitCnt = 0;
+                                long hitBytes = 0L;
+                                bool shouldFire = false;
+                                lock (sync) {
+                                    stats[0] = stats[0] + scanned;
+                                    long now = DateTime.GetCurrentUnixMilliseconds();
+                                    if (now - stats[2] >= 160L) {
+                                        stats[2] = now;
+                                        shouldFire = true;
+                                        hitCnt = results.Count + localHits.Count;
+                                        hitBytes = stats[0];
+                                    }
+                                }
+                                if (shouldFire) { onProgress(hitCnt, hitBytes); }
+                            }
+                        }
+                    } finally {
+                        NativeMemory.Free(findData);
+                    }
+                    lock (sync) {
+                        for (int k = 0; k < localHits.Count; k = k + 1) { results.Add(localHits[k]); }
+                        q[1] = q[1] - 1;
+                    }
+                });
+            }
+            while (true) {
+                int rem = 0;
+                lock (sync) { rem = q[1]; }
+                if (rem <= 0) { break; }
+                Thread.Sleep(12);
+            }
+        }
+
+        // 按体积降序排序，截取 Top MAX_RESULTS
+        int n = results.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            int maxIdx = i;
+            for (int j = i + 1; j < n; j = j + 1) {
+                if (results[j].sizeBytes > results[maxIdx].sizeBytes) { maxIdx = j; }
+            }
+            if (maxIdx != i) {
+                LargeFileItem tmp = results[i];
+                results[i] = results[maxIdx];
+                results[maxIdx] = tmp;
+            }
+        }
+        if (results.Count > LargeFileEngine.MAX_RESULTS) {
+            List<LargeFileItem> top = new List<LargeFileItem>();
+            for (int i = 0; i < LargeFileEngine.MAX_RESULTS; i = i + 1) { top.Add(results[i]); }
+            return top;
+        }
+        return results;
+    }
+
+    private static void ExpandSeedDirs(
+        string dirPath, long minBytes, long nowTicks, int depth, int maxDepth,
+        List<string> seeds, List<LargeFileItem> directHits) {
+        if (LargeFileEngine.IsProtectedSystemPath(dirPath)) { return; }
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        PlatformFs.FastListDir(dirPath, names, sizes, attrs, ticks);
+        string prefix = dirPath.EndsWith(PlatformPaths.Separator()) ? dirPath : dirPath + PlatformPaths.Separator();
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string full = prefix + names[i];
+            int a = attrs[i];
+            if ((a & (PlatformFs.FILE_ATTR_REPARSE_POINT | PlatformFs.FILE_ATTR_DEVICE)) != 0) { continue; }
+            if ((a & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                if ((a & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) { continue; }
+                if (LargeFileEngine.IsProtectedSystemPath(full)) { continue; }
+                if (depth + 1 < maxDepth) {
+                    LargeFileEngine.ExpandSeedDirs(full, minBytes, nowTicks, depth + 1, maxDepth, seeds, directHits);
+                } else {
+                    seeds.Add(full);
+                }
+            } else {
+                long sz = sizes[i];
+                if (sz >= minBytes) {
+                    if ((a & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0) {
+                        sz = PlatformFs.GetAllocatedFileSize(full, sz);
+                    }
+                    if (sz >= minBytes && !LargeFileEngine.IsProtectedSystemPath(full)) {
+                        directHits.Add(LargeFileEngine.ClassifyLargeFile(full, names[i], sz, ticks[i], nowTicks));
+                    }
+                }
+            }
+        }
+    }
+
+    private static long ScanSubtreeForLarge(
+        string rootDir, long minBytes, long nowTicks, CancellationToken token,
+        nint findData, List<LargeFileItem> outHits) {
+        long scannedFiles = 0L;
+        #if WINDOWS
+        List<string> stack = new List<string>();
+        stack.Add(rootDir);
+        Span<int> i32 = new Span<int>(findData, 10);
+        Span<byte> bName = new Span<byte>(findData + 44, 8);
+
+        while (stack.Count > 0) {
+            if (token != null && token.IsCancellationRequested) { break; }
+            int last = stack.Count - 1;
+            string cur = stack[last];
+            stack.RemoveAt(last);
+            if (LargeFileEngine.IsProtectedSystemPath(cur)) { continue; }
+
+            string prefix = PlatformPaths.Prefix(cur);
+            string pat = prefix + "*";
+            if (pat.Length >= 240 && !pat.StartsWith("\\\\?\\")) { pat = "\\\\?\\" + pat; }
+            nint wPat = Wide.Of(pat);
+            nint hFind = LargeFileEngine.WinFindFirstFileExW(wPat, 1, findData, 0, 0, 2);
+            Wide.Free(wPat);
+            if (hFind == -1 || hFind == 0) { continue; }
+            try {
+                while (true) {
+                    int attrs = i32[0];
+                    if ((attrs & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                        if ((attrs & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                            int c0 = (bName[0] & 255) | ((bName[1] & 255) << 8);
+                            int c1 = (bName[2] & 255) | ((bName[3] & 255) << 8);
+                            int c2 = (bName[4] & 255) | ((bName[5] & 255) << 8);
+                            bool isDot = (c0 == 46 && (c1 == 0 || (c1 == 46 && c2 == 0)));
+                            if (!isDot) {
+                                string sub = prefix + Wide.Read(findData + 44);
+                                if (!LargeFileEngine.IsProtectedSystemPath(sub)) {
+                                    stack.Add(sub);
+                                }
+                            }
+                        }
+                    } else {
+                        scannedFiles = scannedFiles + 1L;
+                        long hiSize = (long)i32[7] & 0xFFFFFFFFL;
+                        long loSize = (long)i32[8] & 0xFFFFFFFFL;
+                        long fsize = (hiSize << 32) | loSize;
+                        // 仅当文件体积达标时才解码文件名，其余 99.9% 小文件零字符串分配
+                        if (fsize >= minBytes && (attrs & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                            string fname = Wide.Read(findData + 44);
+                            string fpath = prefix + fname;
+                            if ((attrs & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0) {
+                                fsize = PlatformFs.GetAllocatedFileSize(fpath, fsize);
+                            }
+                            if (fsize >= minBytes && !LargeFileEngine.IsProtectedSystemPath(fpath)) {
+                                long loW = (long)i32[5] & 0xFFFFFFFFL;
+                                long hiW = (long)i32[6] & 0xFFFFFFFFL;
+                                long wTicks = (hiW << 32) | loW;
+                                outHits.Add(LargeFileEngine.ClassifyLargeFile(fpath, fname, fsize, wTicks, nowTicks));
+                            }
+                        }
+                    }
+                    if (LargeFileEngine.WinFindNextFileW(hFind, findData) == 0) { break; }
+                }
+            } finally {
+                LargeFileEngine.WinFindClose(hFind);
+            }
+        }
+        #else
+        // macOS / Linux：走平台层的目录枚举（readdir + fstatat），逻辑与 Windows 分支一致
+        List<string> stack = new List<string>();
+        stack.Add(rootDir);
+        string sep = PlatformPaths.Separator();
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrsList = new List<int>();
+        List<long> ticksList = new List<long>();
+        while (stack.Count > 0) {
+            if (token != null && token.IsCancellationRequested) { break; }
+            int last = stack.Count - 1;
+            string cur = stack[last];
+            stack.RemoveAt(last);
+            if (LargeFileEngine.IsProtectedSystemPath(cur)) { continue; }
+            names.Clear();
+            sizes.Clear();
+            attrsList.Clear();
+            ticksList.Clear();
+            PlatformFs.FastListDir(cur, names, sizes, attrsList, ticksList);
+            string prefix = cur.EndsWith(sep) ? cur : cur + sep;
+            for (int i = 0; i < names.Count; i = i + 1) {
+                int a = attrsList[i];
+                if ((a & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                    if ((a & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) { continue; }
+                    string sub = prefix + names[i];
+                    if (!LargeFileEngine.IsProtectedSystemPath(sub)) { stack.Add(sub); }
+                } else {
+                    scannedFiles = scannedFiles + 1L;
+                    long fsize = sizes[i];
+                    if (fsize >= minBytes) {
+                        string fpath = prefix + names[i];
+                        if ((a & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0) {
+                            fsize = PlatformFs.GetAllocatedFileSize(fpath, fsize);
+                        }
+                        if (fsize >= minBytes && !LargeFileEngine.IsProtectedSystemPath(fpath)) {
+                            outHits.Add(LargeFileEngine.ClassifyLargeFile(fpath, names[i], fsize, ticksList[i], nowTicks));
+                        }
+                    }
+                }
+            }
+        }
+        #endif
+        return scannedFiles;
+    }
+
+    // 回收与分类移动共用保护规则，在实际操作前再次检查。
+    private static bool CanHandle(string path) {
+        if (!PlatformFs.IsPlainFile(path) || (PlatformFs.GetFileAttrs(path) & PlatformFs.FILE_ATTR_READONLY) != 0) { return false; }
+        string leaf = path.Substring(path.LastIndexOf(PlatformPaths.Separator()) + 1);
+        return !LargeFileEngine.ClassifyLargeFile(path, leaf, 0L, 0L, 0L).protectedFile;
+    }
+
+    public static LargeFileActionReport MoveFilesToRecycleBin(List<string> paths) {
+        LargeFileActionReport rep = new LargeFileActionReport();
+        for (int i = 0; i < paths.Count; i = i + 1) {
+            string p = paths[i];
+            if (p == null || p == "" || !File.Exists(p)) {
+                rep.skippedCount = rep.skippedCount + 1;
+                continue;
+            }
+            if (!LargeFileEngine.CanHandle(p)) {
+                rep.skippedCount = rep.skippedCount + 1;
+                rep.errors.Add("已跳过受保护、只读或链接文件：" + p);
+                continue;
+            }
+            long sz = File.GetSize64(p);
+            if (PlatformFs.MoveToRecycleBin(p)) {
+                rep.processedCount = rep.processedCount + 1;
+                rep.totalBytes = rep.totalBytes + sz;
+            } else {
+                rep.skippedCount = rep.skippedCount + 1;
+                rep.errors.Add("移入回收站失败（可能正被程序占用）：" + p);
+            }
+        }
+        rep.message = "已移入" + PlatformPaths.TrashName() + " " + Convert.ToString(rep.processedCount) + " 个（"
+            + DiskScanner.FormatBytes(rep.totalBytes) + "），清空前仍占空间。跳过 " + Convert.ToString(rep.skippedCount) + " 个";
+        return rep;
+    }
+
+    // 无损移到其他盘（例如 D:\DiskButler_BigFiles\）：复制 -> 字节精确核验 -> 删除源文件
+    public static LargeFileActionReport MoveFilesToDrive(List<string> paths, string targetDriveRoot) {
+        LargeFileActionReport rep = new LargeFileActionReport();
+        string drv = PlatformFs.NormalizeVolumeRoot(targetDriveRoot);
+        if (drv == "" || !PlatformFs.IsFixedVolume(drv)
+            || drv == PlatformFs.NormalizeVolumeRoot(PlatformPaths.DefaultScanRoot())) {
+            rep.message = "请选择系统盘以外的其他目标卷";
+            return rep;
+        }
+        return LargeFileEngine.MoveIntoFolder(paths, PlatformPaths.Combine(drv, "DiskButler_BigFiles"), false);
+    }
+
+    public static string CategoryFolder(string path) {
+        string leaf = path.Substring(path.LastIndexOf(PlatformPaths.Separator()) + 1);
+        LargeFileItem item = LargeFileEngine.ClassifyLargeFile(path, leaf, 0L, 0L, 0L);
+        if (item.category == "video") { return "视频"; }
+        if (item.category == "archive") { return "压缩包"; }
+        if (item.category == "installer") { return item.ext == ".log" || item.ext == ".dmp" || item.ext == ".tmp" ? "日志和临时文件" : "安装包"; }
+        return "其他文件";
+    }
+
+    public static LargeFileActionReport MoveIntoFolder(List<string> paths, string folder, bool organize) {
+        LargeFileActionReport rep = new LargeFileActionReport();
+        if (!PlatformFs.PlainPath(folder) || LargeFileEngine.IsProtectedSystemPath(folder)) {
+            rep.message = "请选择普通文件夹，不能使用链接、系统目录或磁盘根目录"; return rep;
+        }
+        string volume = PlatformFs.VolumeRootOf(folder);
+        long free = PlatformFs.VolumeUsage(volume).availBytes;
+        long need = 0L;
+        for (int k = 0; k < paths.Count; k = k + 1) {
+            if (LargeFileEngine.CanHandle(paths[k]) && PlatformFs.VolumeRootOf(paths[k]) != volume) {
+                need = need + File.GetSize64(paths[k]);
+            }
+        }
+        if (need > 0L && free < need + 104857600L) {
+            rep.message = "目标空间不足，需要 " + DiskScanner.FormatBytes(need) + " 并预留 100 MB。原件未动"; return rep;
+        }
+        for (int i = 0; i < paths.Count; i = i + 1) {
+            string src = paths[i];
+            if (src == null || src == "" || !File.Exists(src)) {
+                rep.skippedCount = rep.skippedCount + 1;
+                continue;
+            }
+            if (!LargeFileEngine.CanHandle(src)) {
+                rep.skippedCount = rep.skippedCount + 1;
+                rep.errors.Add("已跳过受保护、只读或链接文件：" + src);
+                continue;
+            }
+            long sz = File.GetSize64(src);
+            int cut = src.LastIndexOf(PlatformPaths.Separator());
+            string name = cut >= 0 && cut < src.Length - 1 ? src.Substring(cut + 1) : src;
+            string dstFolder = organize ? PlatformPaths.Combine(folder, LargeFileEngine.CategoryFolder(src)) : folder;
+            if (!PlatformFs.PlainPath(dstFolder) || cut < 0 || src.Substring(0, cut) == dstFolder) {
+                rep.skippedCount = rep.skippedCount + 1; continue;
+            }
+            if (!Directory.Exists(dstFolder)) { Directory.CreateDirectoryRecursive(dstFolder); }
+            string dst = LargeFileEngine.UniqueTargetPath(dstFolder, name);
+            if (dst == "" || !PlatformFs.PlainPath(dst)) { rep.skippedCount = rep.skippedCount + 1; continue; }
+            if (PlatformFs.VolumeRootOf(src) == volume) {
+                if (PlatformFs.MovePath(src, dst)) {
+                    rep.processedCount = rep.processedCount + 1;
+                    rep.totalBytes = rep.totalBytes + sz;
+                } else { rep.skippedCount = rep.skippedCount + 1; rep.errors.Add("移动失败，原件仍在：" + src); }
+                continue;
+            }
+
+            if (!PlatformFs.CopyFilePreserve(src, dst)) {
+                rep.skippedCount = rep.skippedCount + 1;
+                rep.errors.Add("复制到目标盘失败：" + src);
+                continue;
+            }
+            if (!PlatformFs.SameContent(src, dst, sz)) {
+                rep.skippedCount = rep.skippedCount + 1;
+                rep.errors.Add("副本核验失败，已保留原件：" + src);
+                continue;
+            }
+            if (PlatformFs.DeletePlainFile(src)) {
+                rep.processedCount = rep.processedCount + 1;
+                rep.totalBytes = rep.totalBytes + sz;
+            } else {
+                rep.skippedCount = rep.skippedCount + 1;
+                rep.errors.Add("已复制到 " + dst + "，未能确认原件已删除，请检查：" + src);
+            }
+        }
+        rep.message = "已移动到 " + folder + " 共 " + Convert.ToString(rep.processedCount) + " 个文件（"
+            + DiskScanner.FormatBytes(rep.totalBytes) + "）"
+            + (rep.skippedCount > 0 ? ("；跳过 " + Convert.ToString(rep.skippedCount) + " 个") : "");
+        return rep;
+    }
+
+    private static string UniqueTargetPath(string folder, string fileName) {
+        string candidate = PlatformPaths.Combine(folder, fileName);
+        if (PlatformFs.GetFileAttrs(candidate) == -1) { return candidate; }
+        int dot = fileName.LastIndexOf(".");
+        string stem = dot > 0 ? fileName.Substring(0, dot) : fileName;
+        string ext = dot > 0 ? fileName.Substring(dot) : "";
+        for (int n = 1; n < 1000; n = n + 1) {
+            string next = PlatformPaths.Combine(folder, stem + "_" + Convert.ToString(n) + ext);
+            if (PlatformFs.GetFileAttrs(next) == -1) { return next; }
+        }
+        return "";
+    }
+}

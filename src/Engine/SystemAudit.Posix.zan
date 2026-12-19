@@ -1,0 +1,534 @@
+using System;
+using Zan.Diagnostics;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+#if !WINDOWS
+
+// SystemAudit 的 macOS / Linux 实现：开机启动项与交换空间。
+//   Linux：XDG 自启目录（~/.config/autostart 与 /etc/xdg/autostart，用户目录的同名文件按规范覆盖系统项）、
+//          systemd 用户服务（default.target.wants）、crontab 的 @reboot 行（只读展示）；
+//   macOS：~/Library/LaunchAgents（可逆启停）、/Library/LaunchAgents 与 /Library/LaunchDaemons（只读展示）。
+// 启停一律可逆：不删除任何系统文件，系统级条目只允许“暂停”，不允许“删除”。
+public partial class SystemAudit {
+    private const string DisabledMark = "# Disabled by DiskButler";
+    private const string XdgSystemAutostartDir = "/etc/xdg/autostart";
+
+    private static string ReadText(string path) {
+        try {
+            return File.ReadAllText(path);
+        } catch (Exception _ex) {
+            return "";
+        }
+    }
+
+    // ---------- Linux：XDG autostart ----------
+
+    private static string XdgConfigHome() {
+        string configHome = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        if (configHome == null || configHome == "") { configHome = PlatformPaths.HomeDir() + "/.config"; }
+        return configHome;
+    }
+
+    private static string XdgUserAutostartDir() {
+        return SystemAudit.XdgConfigHome() + "/autostart";
+    }
+
+    // 取 .desktop 项的字段值（精确键优先，其次带语言后缀的本地化键）
+    private static string DesktopValue(string text, string key) {
+        if (text == "") { return ""; }
+        string localized = "";
+        List<string> lines = text.Replace("\r", "").Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line == "" || line.StartsWith("#") || line.StartsWith("[")) { continue; }
+            int eq = line.IndexOf("=", 0);
+            if (eq <= 0) { continue; }
+            string k = line.Substring(0, eq).Trim();
+            if (k == key) { return line.Substring(eq + 1).Trim(); }
+            if (localized == "" && k.StartsWith(key + "[") && k.EndsWith("]")) { localized = line.Substring(eq + 1).Trim(); }
+        }
+        return localized;
+    }
+
+    private static bool DesktopIsTrue(string text, string key) {
+        return SystemAudit.DesktopValue(text, key).ToLower() == "true";
+    }
+
+    // 改写 .desktop 字段：value 为 null 表示删除该字段；写回时落回 [Desktop Entry] 段首
+    private static string DesktopSetFlag(string text, string key, string value) {
+        List<string> lines = text.Replace("\r", "").Split("\n");
+        List<string> kept = new List<string>();
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i];
+            string trimmed = line.Trim();
+            bool same = false;
+            if (trimmed != "" && !trimmed.StartsWith("#") && !trimmed.StartsWith("[")) {
+                int eq = trimmed.IndexOf("=", 0);
+                same = eq > 0 && trimmed.Substring(0, eq).Trim() == key;
+            }
+            if (!same) { kept.Add(line); }
+        }
+        if (value == null) { return SystemAudit.JoinLines(kept); }
+        List<string> result = new List<string>();
+        bool inserted = false;
+        for (int i = 0; i < kept.Count; i = i + 1) {
+            result.Add(kept[i]);
+            if (!inserted && kept[i].Trim() == "[Desktop Entry]") {
+                result.Add(key + "=" + value);
+                inserted = true;
+            }
+        }
+        if (!inserted) { result.Add(key + "=" + value); }
+        return SystemAudit.JoinLines(result);
+    }
+
+    private static string JoinLines(List<string> lines) {
+        string s = "";
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            s = s + lines[i] + "\n";
+        }
+        return s;
+    }
+
+    private static void CollectDesktopEntries(List<StartupAuditItem> items, string dir, string kind, string impact, bool canDelete) {
+        if (!Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFileNames(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string file = files[i];
+            if (!file.ToLower().EndsWith(".desktop")) { continue; }
+            string text = SystemAudit.ReadText(dir + "/" + file);
+            // 系统项会被用户目录里的同名文件覆盖，启用状态以覆盖文件为准
+            string effective = text;
+            if (kind == "xdg_system") {
+                string overridePath = SystemAudit.XdgUserAutostartDir() + "/" + file;
+                if (File.Exists(overridePath)) { effective = SystemAudit.ReadText(overridePath); }
+            }
+            string name = SystemAudit.DesktopValue(text, "Name");
+            if (name == "") { name = file.Substring(0, file.Length - 8); }
+            StartupAuditItem it = new StartupAuditItem();
+            it.id = kind + "|" + file;
+            it.name = name;
+            it.command = SystemAudit.DesktopValue(text, "Exec");
+            it.sourceKind = kind;
+            it.impact = impact;
+            it.enabled = !SystemAudit.DesktopIsTrue(effective, "Hidden")
+                && SystemAudit.DesktopValue(effective, "X-GNOME-Autostart-enabled").ToLower() != "false";
+            it.canToggle = true;
+            it.canDelete = canDelete;
+            SystemAudit.ClassifyStartupAdvice(it);
+            items.Add(it);
+        }
+    }
+
+    // 暂停 = 在用户目录写覆盖文件并置 Hidden；恢复 = 去掉本工具写入的禁用标记（系统项直接删掉覆盖文件）
+    private static bool SetDesktopEnabled(string kind, string file, bool enable) {
+        string userPath = SystemAudit.XdgUserAutostartDir() + "/" + file;
+        string text = "";
+        if (File.Exists(userPath)) {
+            text = SystemAudit.ReadText(userPath);
+        } else if (kind == "xdg_system") {
+            text = SystemAudit.ReadText(SystemAudit.XdgSystemAutostartDir + "/" + file);
+        }
+        if (text == "") { return false; }
+        bool ours = text.Contains(SystemAudit.DisabledMark);
+        if (enable && kind == "xdg_system" && ours) {
+            try {
+                File.Delete(userPath);
+                return true;
+            } catch (Exception _ex) {
+                return false;
+            }
+        }
+        // 规范做法：Hidden=true 即停用，恢复时删掉该字段
+        text = SystemAudit.DesktopSetFlag(text, "Hidden", enable ? null : "true");
+        text = text.Replace(SystemAudit.DisabledMark, "");
+        if (!enable) {
+            while (text.EndsWith("\n")) { text = text.Substring(0, text.Length - 1); }
+            text = text + "\n" + SystemAudit.DisabledMark + "\n";
+        }
+        try {
+            if (!Directory.Exists(SystemAudit.XdgUserAutostartDir())) {
+                Directory.CreateDirectoryRecursive(SystemAudit.XdgUserAutostartDir());
+            }
+            File.WriteAllText(userPath, text);
+            return true;
+        } catch (Exception _ex) {
+            return false;
+        }
+    }
+
+    // ---------- Linux：systemd 用户服务 ----------
+
+    private static string SystemdUserDir() {
+        return SystemAudit.XdgConfigHome() + "/systemd/user";
+    }
+
+    private static string SystemdExecStart(string unit, bool global) {
+        string text = SystemAudit.ReadText(SystemAudit.SystemdUserDir() + "/" + unit);
+        if (text == "" && global) {
+            text = SystemAudit.ReadText("/etc/systemd/user/" + unit);
+            if (text == "") { text = SystemAudit.ReadText("/usr/lib/systemd/user/" + unit); }
+        }
+        if (text == "") { return "systemctl --user status " + unit; }
+        List<string> lines = text.Replace("\r", "").Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line.StartsWith("ExecStart=")) { return line.Substring(10).Trim(); }
+        }
+        return "systemctl --user status " + unit;
+    }
+
+    private static void CollectSystemdUserUnits(List<StartupAuditItem> items) {
+        string unitDir = SystemAudit.SystemdUserDir();
+        string wantsDir = unitDir + "/default.target.wants";
+        if (!Directory.Exists(unitDir)) { return; }
+        List<string> units = Directory.GetFileNames(unitDir);
+        for (int i = 0; i < units.Count; i = i + 1) {
+            string unit = units[i];
+            if (!unit.ToLower().EndsWith(".service") && !unit.ToLower().EndsWith(".timer")) { continue; }
+            StartupAuditItem it = new StartupAuditItem();
+            it.id = "systemd_user|" + unit;
+            it.name = unit;
+            it.command = SystemAudit.SystemdExecStart(unit, false);
+            it.sourceKind = "systemd_user";
+            it.impact = "用户服务";
+            it.enabled = File.Exists(wantsDir + "/" + unit);
+            it.canToggle = true;
+            it.canDelete = true;
+            SystemAudit.ClassifyStartupAdvice(it);
+            items.Add(it);
+        }
+        // 系统为所有用户默认启用的用户服务：可由用户停用（systemctl --user disable），但不可删除
+        string globalWants = "/etc/systemd/user/default.target.wants";
+        if (Directory.Exists(globalWants)) {
+            List<string> linked = Directory.GetFileNames(globalWants);
+            for (int i = 0; i < linked.Count; i = i + 1) {
+                string unit = linked[i];
+                if (File.Exists(unitDir + "/" + unit)) { continue; }
+                StartupAuditItem it = new StartupAuditItem();
+                it.id = "systemd_global|" + unit;
+                it.name = unit;
+                it.command = SystemAudit.SystemdExecStart(unit, true);
+                it.sourceKind = "systemd_global";
+                it.impact = "系统级用户服务";
+                it.enabled = true;
+                it.canToggle = true;
+                it.canDelete = false;
+                SystemAudit.ClassifyStartupAdvice(it);
+                items.Add(it);
+            }
+        }
+    }
+
+    private static bool SystemctlUser(string action, string unit) {
+        List<string> args = new List<string>();
+        args.Add("--user");
+        args.Add(action);
+        args.Add(unit);
+        return Process.RunSafe("systemctl", args, 8000) == 0;
+    }
+
+    // ---------- Linux：crontab 的 @reboot（只读） ----------
+
+    private static void CollectCronReboot(List<StartupAuditItem> items) {
+        List<string> args = new List<string>();
+        args.Add("-l");
+        ProcessResult r = Process.CaptureSafe("crontab", args, 4000);
+        if (r == null || r.lines == null || r.exitCode != 0) { return; }
+        int index = 0;
+        for (int i = 0; i < r.lines.Count; i = i + 1) {
+            string line = r.lines[i] == null ? "" : r.lines[i].Trim();
+            if (!line.StartsWith("@reboot")) { continue; }
+            StartupAuditItem it = new StartupAuditItem();
+            it.id = "cron|" + Convert.ToString(index);
+            it.name = "@reboot 定时任务 " + Convert.ToString(index + 1);
+            it.command = line;
+            it.sourceKind = "cron";
+            it.impact = "计划任务 (cron)";
+            it.enabled = true;
+            it.canToggle = false;
+            it.canDelete = false;
+            SystemAudit.ClassifyStartupAdvice(it);
+            items.Add(it);
+            index = index + 1;
+        }
+    }
+
+    // ---------- macOS：launchd 的 plist ----------
+
+    private static string UnescapeXml(string s) {
+        return s.Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", "\"").Replace("&apos;", "'").Replace("&amp;", "&");
+    }
+
+    // 取 <key>key</key> 后紧跟的 <string>；仅当两者之间没有别的 <key> 时才算属于该键
+    private static string PlistValue(string text, string key) {
+        int k = text.IndexOf("<key>" + key + "</key>", 0);
+        if (k < 0) { return ""; }
+        int s = text.IndexOf("<string>", k);
+        if (s < 0) { return ""; }
+        int nextKey = text.IndexOf("<key>", k + 5);
+        if (nextKey >= 0 && nextKey < s) { return ""; }
+        int e = text.IndexOf("</string>", s);
+        if (e < 0) { return ""; }
+        return SystemAudit.UnescapeXml(text.Substring(s + 8, e - s - 8));
+    }
+
+    // 取 <key>key</key> 后 <array> 里的第一个 <string>（ProgramArguments 的首个元素即可执行文件）
+    private static string PlistFirstArrayString(string text, string key) {
+        int k = text.IndexOf("<key>" + key + "</key>", 0);
+        if (k < 0) { return ""; }
+        int a = text.IndexOf("<array>", k);
+        if (a < 0) { return ""; }
+        int nextKey = text.IndexOf("<key>", k + 5);
+        if (nextKey >= 0 && nextKey < a) { return ""; }
+        int s = text.IndexOf("<string>", a);
+        if (s < 0) { return ""; }
+        int e = text.IndexOf("</string>", s);
+        if (e < 0) { return ""; }
+        return SystemAudit.UnescapeXml(text.Substring(s + 8, e - s - 8));
+    }
+
+    private static void CollectLaunchPlists(List<StartupAuditItem> items, string dir, string kind, string impact, bool canToggle, bool canDelete) {
+        if (!Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFileNames(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string file = files[i];
+            string lower = file.ToLower();
+            bool loaded = lower.EndsWith(".plist");
+            if (!loaded && !lower.EndsWith(".plist.disabled")) { continue; }
+            string text = SystemAudit.ReadText(dir + "/" + file);
+            string label = SystemAudit.PlistValue(text, "Label");
+            string prog = SystemAudit.PlistValue(text, "Program");
+            if (prog == "") { prog = SystemAudit.PlistFirstArrayString(text, "ProgramArguments"); }
+            StartupAuditItem it = new StartupAuditItem();
+            it.id = kind + "|" + file;
+            it.name = label != "" ? label : file;
+            it.command = prog;
+            it.sourceKind = kind;
+            it.impact = impact;
+            it.enabled = loaded;
+            it.canToggle = canToggle;
+            it.canDelete = canDelete;
+            SystemAudit.ClassifyStartupAdvice(it);
+            items.Add(it);
+        }
+    }
+
+    // 用户级 agent 的可逆启停：launchd 只加载 *.plist，改名即停用、改回即恢复；同时通知 launchd 立即生效
+    private static string LaunchctlTarget() {
+        return "gui/" + Privileges.UserSid() + "/";
+    }
+
+    private static bool SetLaunchAgentEnabled(string file, bool enable) {
+        string dir = PlatformPaths.HomeDir() + "/Library/LaunchAgents";
+        string path = dir + "/" + file;
+        string text = SystemAudit.ReadText(path);
+        if (text == "") { return false; }
+        string label = SystemAudit.PlistValue(text, "Label");
+        string plistPath = path.EndsWith(".disabled") ? path.Substring(0, path.Length - 9) : path;
+        try {
+            string target = enable ? plistPath : plistPath + ".disabled";
+            if (target != path) {
+                if (File.Exists(target)) { return false; }
+                if (!PlatformFs.MovePath(path, target)) { return false; }
+            }
+        } catch (Exception _ex) {
+            return false;
+        }
+        List<string> args = new List<string>();
+        args.Add(enable ? "bootstrap" : "bootout");
+        if (enable) {
+            args.Add(SystemAudit.LaunchctlTarget());
+            args.Add(plistPath);
+        } else {
+            args.Add(SystemAudit.LaunchctlTarget() + label);
+        }
+        // launchctl 需要用户的图形会话；失败不影响“下次登录不再启动”的结果
+        Process.RunSafe("/bin/launchctl", args, 6000);
+        return true;
+    }
+
+    // ---------- 对外入口 ----------
+
+    public static List<StartupAuditItem> PosixListStartupItems() {
+        List<StartupAuditItem> items = new List<StartupAuditItem>();
+        #if LINUX
+        SystemAudit.CollectDesktopEntries(items, SystemAudit.XdgUserAutostartDir(), "xdg_user", "当前用户", true);
+        SystemAudit.CollectDesktopEntries(items, SystemAudit.XdgSystemAutostartDir, "xdg_system", "系统全局", false);
+        SystemAudit.CollectSystemdUserUnits(items);
+        SystemAudit.CollectCronReboot(items);
+        #else
+        SystemAudit.CollectLaunchPlists(items, PlatformPaths.HomeDir() + "/Library/LaunchAgents", "launch_user", "当前用户", true, true);
+        SystemAudit.CollectLaunchPlists(items, "/Library/LaunchAgents", "launch_common", "所有用户", false, false);
+        SystemAudit.CollectLaunchPlists(items, "/Library/LaunchDaemons", "launch_daemon", "系统守护进程", false, false);
+        #endif
+        return items;
+    }
+
+    public static bool PosixSetStartupEnabled(string id, bool enable) {
+        if (id == null || id == "") { return false; }
+        int sep = id.IndexOf("|");
+        if (sep <= 0) { return false; }
+        string kind = id.Substring(0, sep);
+        string name = id.Substring(sep + 1);
+        if (kind == "xdg_user" || kind == "xdg_system") {
+            return SystemAudit.SetDesktopEnabled(kind, name, enable);
+        }
+        #if LINUX
+        if (kind == "systemd_user" || kind == "systemd_global") {
+            return SystemAudit.SystemctlUser(enable ? "enable" : "disable", name);
+        }
+        #else
+        if (kind == "launch_user") {
+            return SystemAudit.SetLaunchAgentEnabled(name, enable);
+        }
+        #endif
+        return false;
+    }
+
+    public static bool PosixDeleteStartupItem(string id, string adviceLevel, ref string message) {
+        if (adviceLevel == "keep") {
+            message = "系统/安全/驱动类关键项已锁定，禁止删除";
+            return false;
+        }
+        if (id == null || id == "") {
+            message = "无效的启动项标识";
+            return false;
+        }
+        int sep = id.IndexOf("|");
+        if (sep <= 0) {
+            message = "无法解析启动项来源";
+            return false;
+        }
+        string kind = id.Substring(0, sep);
+        string name = id.Substring(sep + 1);
+        string path = "";
+        #if LINUX
+        if (kind == "xdg_user") { path = SystemAudit.XdgUserAutostartDir() + "/" + name; }
+        else if (kind == "systemd_user") { path = SystemAudit.SystemdUserDir() + "/" + name; }
+        #else
+        if (kind == "launch_user") { path = PlatformPaths.HomeDir() + "/Library/LaunchAgents/" + name; }
+        #endif
+        if (path == "") {
+            message = "系统级启动项需要管理员权限，这里只支持暂停，不支持删除";
+            return false;
+        }
+        if (!File.Exists(path)) {
+            message = "该启动项文件已不存在：" + name;
+            return false;
+        }
+        #if MACOS
+        // 先取出标签：文件进回收站之后就读不到了
+        string label = SystemAudit.PlistValue(SystemAudit.ReadText(path), "Label");
+        #endif
+        if (!PlatformFs.MoveToRecycleBin(path)) {
+            message = "移除启动项失败（文件可能正被系统占用）：" + name;
+            return false;
+        }
+        #if MACOS
+        if (label != "") {
+            List<string> args = new List<string>();
+            args.Add("bootout");
+            args.Add(SystemAudit.LaunchctlTarget() + label);
+            Process.RunSafe("/bin/launchctl", args, 6000);
+        }
+        #endif
+        message = "已将启动项「" + name + "」移入回收站（误删可随时还原，软件本体未受影响）";
+        return true;
+    }
+
+    // ---------- 交换空间（Windows 的“虚拟内存页面文件”在 macOS / Linux 上的对应物） ----------
+
+    private static long MemInfoKb(List<string> lines, string key) {
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line.StartsWith(key)) { return SystemAudit.ParseLeadingLong(line.Substring(key.Length).Trim()); }
+        }
+        return -1L;
+    }
+
+    private static long ParseLeadingLong(string s) {
+        if (s == null || s == "") { return 0L; }
+        long v = 0L;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { break; }
+            v = v * 10L + (long)(c - 48);
+        }
+        return v;
+    }
+
+    // 解析 "total = 3072.00M" 这类写法，返回 MB
+    private static long ParseSizeMb(string s, string key) {
+        int k = s.IndexOf(key, 0);
+        if (k < 0) { return 0L; }
+        string rest = s.Substring(k + key.Length).Trim();
+        string num = "";
+        for (int i = 0; i < rest.Length; i = i + 1) {
+            int c = rest[i] & 255;
+            if (c < 48 || c > 57) { break; }
+            num = num + rest.Substring(i, 1);
+        }
+        long mb = SystemAudit.ParseLeadingLong(num);
+        string tail = rest.Substring(num.Length);
+        while (tail.StartsWith(" ")) { tail = tail.Substring(1); }
+        if (tail.StartsWith("G")) { mb = mb * 1024L; }
+        if (tail.StartsWith("K")) { mb = mb / 1024L; }
+        return mb;
+    }
+
+    public static void PosixCheckPagefile(PagefileReport rep) {
+        rep.autoManaged = true;
+        #if LINUX
+        long totalKb = SystemAudit.MemInfoKb(SystemAudit.ReadLinesSafe("/proc/meminfo"), "SwapTotal:");
+        long freeKb = SystemAudit.MemInfoKb(SystemAudit.ReadLinesSafe("/proc/meminfo"), "SwapFree:");
+        if (totalKb < 0L) { totalKb = 0L; }
+        if (freeKb < 0L) { freeKb = 0L; }
+        List<string> devices = new List<string>();
+        List<string> swapLines = SystemAudit.ReadLinesSafe("/proc/swaps");
+        for (int i = 0; i < swapLines.Count; i = i + 1) {
+            string line = swapLines[i].Trim();
+            if (line == "" || line.StartsWith("Filename")) { continue; }
+            int sp = line.IndexOf(" ", 0);
+            devices.Add(sp > 0 ? line.Substring(0, sp) : line);
+        }
+        rep.configuredText = devices.Count > 0 ? string.Join("; ", devices) : "未配置交换设备";
+        rep.activeTotalMb = totalKb / 1024L;
+        rep.activeText = totalKb > 0L
+            ? ("交换空间 " + DiskScanner.FormatBytes(totalKb * 1024L) + "，已用 " + DiskScanner.FormatBytes((totalKb - freeKb) * 1024L))
+            : "无交换空间";
+        if (totalKb == 0L) {
+            rep.issues.Add("当前未启用交换空间（swap），内存吃紧时程序可能被系统直接终止。");
+        }
+        #else
+        List<string> args = new List<string>();
+        args.Add("-n");
+        args.Add("vm.swapusage");
+        ProcessResult r = Process.CaptureSafe("/usr/sbin/sysctl", args, 4000);
+        string text = r != null && r.lines != null && r.lines.Count > 0 ? r.lines[0] : "";
+        long totalMb = SystemAudit.ParseSizeMb(text, "total =");
+        long usedMb = SystemAudit.ParseSizeMb(text, "used =");
+        rep.configuredText = "系统自动管理的交换文件";
+        rep.activeTotalMb = totalMb;
+        rep.activeText = totalMb > 0L
+            ? ("交换文件已用 " + Convert.ToString(usedMb) + " MB / 共 " + Convert.ToString(totalMb) + " MB")
+            : "当前未使用交换文件";
+        #endif
+    }
+
+    private static List<string> ReadLinesSafe(string path) {
+        try {
+            return File.ReadAllLines(path);
+        } catch (Exception _ex) {
+            return new List<string>();
+        }
+    }
+}
+
+#endif

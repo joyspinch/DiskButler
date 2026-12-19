@@ -1,0 +1,548 @@
+using System;
+using Zan.Diagnostics;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Desktop.Management;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+// 系统审计引擎（平台无关入口 + Windows 实现；macOS / Linux 实现见 SystemAudit.Posix.zan）：
+// 1. 启动管理：整合 HKCU/HKLM Run、启动文件夹与第三方 TaskScheduler 计划任务，通过 StartupApproved 实现可逆启停；
+// 2. 内存体检：合并同名多进程统计 Top 20 + 字典分类 + 虚拟内存 Pagefile 一致性诊断。
+public partial class SystemAudit {
+    #if WINDOWS
+    [DllImport("advapi32", EntryPoint = "RegSetValueExW")]
+    private static extern int WinRegSetValueExW(
+        nint hKey, nint lpValueName, int Reserved, int dwType, nint lpData, int cbData);
+    #endif
+
+    public static List<StartupAuditItem> ListStartupItems() {
+        List<StartupAuditItem> items = new List<StartupAuditItem>();
+        #if WINDOWS
+        SystemAudit.CollectRegistryRun(items, Registry.Hkcu(), "hkcu_run",
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run", true);
+        SystemAudit.CollectRegistryRun(items, Registry.Hklm(), "hklm_run",
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run", Privileges.IsAdmin());
+
+        string appData = Interop.EnvVar("APPDATA");
+        if (appData != null && appData != "") {
+            SystemAudit.CollectStartupFolder(items, appData + "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+                "user_folder", Registry.Hkcu(),
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder", true);
+        }
+        string progData = Interop.EnvVar("ProgramData");
+        if (progData != null && progData != "") {
+            SystemAudit.CollectStartupFolder(items, progData + "\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp",
+                "common_folder", Registry.Hklm(),
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder", Privileges.IsAdmin());
+        }
+
+        // 计划任务自启检查（原版缺失，补齐非微软第三方计划任务）
+        List<TaskInfo> tasks = TaskScheduler.List();
+        for (int i = 0; i < tasks.Count; i = i + 1) {
+            TaskInfo t = tasks[i];
+            if (t.name == null || t.name == "") { continue; }
+            if (t.name.StartsWith("\\Microsoft\\")) { continue; }
+            StartupAuditItem it = new StartupAuditItem();
+            it.id = "task:" + t.name;
+            it.name = t.name;
+            it.command = t.nextRun != "" ? ("下次运行：" + t.nextRun) : "计划任务触发";
+            it.sourceKind = "task_scheduler";
+            it.impact = "计划任务";
+            it.enabled = (t.status != "Disabled" && t.status != "已禁用");
+            it.canToggle = TaskScheduler.ValidName(t.name);
+            SystemAudit.ClassifyStartupAdvice(it);
+            items.Add(it);
+        }
+        #else
+        items = SystemAudit.PosixListStartupItems();
+        #endif
+        return items;
+    }
+
+    // 为开机启动项生成小白白话建议与防误删保护标记（仅匹配项名与可执行文件名，避免用户名/目录路径误命中）
+    public static void ClassifyStartupAdvice(StartupAuditItem item) {
+        string nm = item.name != null ? item.name.ToLower() : "";
+        string exe = SystemAudit.ExtractExeLeaf(item.command);
+        string hay = nm + " " + exe;
+
+        if (hay.Contains("securityhealth") || hay.Contains("windowsdefender") || hay.Contains("msmpeng")
+            || hay.Contains("huorong") || hay.Contains("hipsdaemon") || hay.Contains("360safe")
+            || hay.Contains("360tray") || hay.Contains("kaspersky") || hay.Contains("avast")) {
+            item.adviceLevel = "keep";
+            item.adviceBadge = "建议保留";
+            item.adviceReason = "安全防护或系统核心组件，请勿暂停或删除。";
+            item.canDelete = false;
+            return;
+        }
+        if (hay.Contains("realtek") || hay.Contains("rtkaud") || hay.Contains("ravcpl")
+            || hay.Contains("nvidia") || hay.Contains("nvbackend") || hay.Contains("igfx")
+            || hay.Contains("igcc") || hay.Contains("radeon") || hay.Contains("amdsoftware")
+            || hay.Contains("syntpenh") || hay.Contains("synaptics") || hay.Contains("etdctrl")
+            || hay.Contains("ctfmon") || hay.Contains("iflyinput") || hay.Contains("sogou")
+            || hay.Contains("baiduime") || hay.Contains("qqpinyin") || hay.Contains("bluetooth")
+            || hay.Contains("logioptions") || hay.Contains("lghub") || hay.Contains("razer")) {
+            item.adviceLevel = "keep";
+            item.adviceBadge = "建议保留";
+            item.adviceReason = "硬件驱动、外设或输入法组件，建议保留。";
+            item.canDelete = false;
+            return;
+        }
+        if (hay.Contains("update") || hay.Contains("updater") || hay.Contains("adobearm")
+            || hay.Contains("jusched") || hay.Contains("bonjour") || hay.Contains("ituneshelper")
+            || hay.Contains("telemetry") || hay.Contains("crashhandler") || hay.Contains("edgeupdate")) {
+            item.adviceLevel = "disable";
+            item.adviceBadge = "建议暂停";
+            item.adviceReason = "后台更新/检测程序，暂停可加快开机速度。";
+            item.canDelete = item.canToggle;
+            return;
+        }
+        if (hay.Contains("wechat") || hay.Contains("weixin") || nm == "qq" || exe == "qq.exe"
+            || hay.Contains("qqprotect") || hay.Contains("dingtalk") || hay.Contains("feishu")
+            || hay.Contains("lark") || hay.Contains("teams") || hay.Contains("discord")
+            || hay.Contains("telegram") || hay.Contains("steam") || hay.Contains("epicgames")
+            || hay.Contains("wegame") || hay.Contains("battlenet") || hay.Contains("spotify")
+            || hay.Contains("cloudmusic") || hay.Contains("qqmusic") || hay.Contains("kugou")
+            || hay.Contains("wps") || hay.Contains("baidunetdisk") || hay.Contains("baiduyun")
+            || hay.Contains("aliyundrive") || hay.Contains("quark") || hay.Contains("thunder")
+            || hay.Contains("xunlei") || hay.Contains("docker") || hay.Contains("onedrive")
+            || hay.Contains("clash")) {
+            item.adviceLevel = "disable";
+            item.adviceBadge = "建议暂停";
+            item.adviceReason = "非开机必需软件，暂停后仍可随时手动打开。";
+            item.canDelete = item.canToggle;
+            return;
+        }
+
+        #if !WINDOWS
+        // macOS / Linux：桌面组件、输入法、无障碍与系统代理必须保留
+        if (hay.Contains("systemd") || hay.Contains("dbus") || hay.Contains("polkit") || hay.Contains("pipewire")
+            || hay.Contains("pulseaudio") || hay.Contains("wireplumber") || hay.Contains("at-spi")
+            || hay.Contains("ibus") || hay.Contains("fcitx") || hay.Contains("im-launch") || hay.Contains("orca")
+            || hay.Contains("gnome-keyring") || hay.Contains("gpg-agent") || hay.Contains("ssh-agent")
+            || hay.Contains("com.apple.") || hay.Contains("timemachine") || hay.Contains("time machine")) {
+            item.adviceLevel = "keep";
+            item.adviceBadge = "建议保留";
+            item.adviceReason = "桌面环境、输入法或系统核心组件，请勿暂停或删除。";
+            item.canDelete = false;
+            return;
+        }
+        #endif
+
+        item.adviceLevel = "optional";
+        item.adviceBadge = "按需自启";
+        item.adviceReason = "普通第三方自启项，不常用可先点暂停观察。";
+        item.canDelete = item.canToggle;
+    }
+
+    private static string ExtractExeLeaf(string cmd) {
+        if (cmd == null || cmd == "") { return ""; }
+        string s = cmd.Trim();
+        if (s.StartsWith("\"")) {
+            int endQ = s.IndexOf("\"", 1);
+            if (endQ > 1) { s = s.Substring(1, endQ - 1); }
+        } else {
+            int sp = s.IndexOf(" ");
+            if (sp > 0) { s = s.Substring(0, sp); }
+        }
+        s = s.Replace("/", "\\").ToLower();
+        int slash = s.LastIndexOf("\\");
+        if (slash >= 0 && slash < s.Length - 1) { return s.Substring(slash + 1); }
+        return s;
+    }
+
+    private static void CollectRegistryRun(
+        List<StartupAuditItem> outItems, nint rootHive, string kind,
+        string runSubKey, string approvedSubKey, bool canToggle) {
+        nint kRun = Registry.OpenKey(rootHive, runSubKey, false);
+        if (kRun == 0) { return; }
+        nint kApp = Registry.OpenKey(rootHive, approvedSubKey, false);
+        try {
+            List<RegistryValue> vals = Registry.EnumValues(kRun);
+            List<RegistryValue> appVals = kApp != 0 ? Registry.EnumValues(kApp) : new List<RegistryValue>();
+            for (int i = 0; i < vals.Count; i = i + 1) {
+                RegistryValue v = vals[i];
+                if (v.name == "") { continue; }
+                StartupAuditItem item = new StartupAuditItem();
+                item.id = kind + "|" + v.name;
+                item.name = v.name;
+                item.command = Registry.GetString(kRun, v.name);
+                item.sourceKind = kind;
+                item.impact = kind == "hkcu_run" ? "当前用户" : "系统全局";
+                item.enabled = SystemAudit.IsApprovedEnabled(appVals, v.name);
+                item.canToggle = canToggle;
+                SystemAudit.ClassifyStartupAdvice(item);
+                outItems.Add(item);
+            }
+        } finally {
+            Registry.CloseKey(kRun);
+            if (kApp != 0) { Registry.CloseKey(kApp); }
+        }
+    }
+
+    private static void CollectStartupFolder(
+        List<StartupAuditItem> outItems, string folderPath, string kind,
+        nint rootHive, string approvedSubKey, bool canToggle) {
+        if (!Directory.Exists(folderPath)) { return; }
+        nint kApp = Registry.OpenKey(rootHive, approvedSubKey, false);
+        List<RegistryValue> appVals = kApp != 0 ? Registry.EnumValues(kApp) : new List<RegistryValue>();
+        try {
+            List<string> files = Directory.GetFileNames(folderPath);
+            for (int i = 0; i < files.Count; i = i + 1) {
+                string fn = files[i];
+                if (fn.ToLower() == "desktop.ini") { continue; }
+                StartupAuditItem item = new StartupAuditItem();
+                item.id = kind + "|" + fn;
+                item.name = fn;
+                item.command = folderPath + "\\" + fn;
+                item.sourceKind = kind;
+                item.impact = "启动目录";
+                item.enabled = SystemAudit.IsApprovedEnabled(appVals, fn);
+                item.canToggle = canToggle;
+                SystemAudit.ClassifyStartupAdvice(item);
+                outItems.Add(item);
+            }
+        } finally {
+            if (kApp != 0) { Registry.CloseKey(kApp); }
+        }
+    }
+
+    private static bool IsApprovedEnabled(List<RegistryValue> appVals, string name) {
+        string lower = name.ToLower();
+        for (int i = 0; i < appVals.Count; i = i + 1) {
+            if (appVals[i].name.ToLower() == lower) {
+                byte[] d = appVals[i].data;
+                if (d != null && d.Length > 0) {
+                    return (d[0] & 1) == 0;
+                }
+            }
+        }
+        return true;
+    }
+
+    // 通过 Windows 标准 StartupApproved（或计划任务 schtasks /change）实现可逆启用/暂停
+    public static bool SetStartupEnabled(string id, bool enable) {
+        #if WINDOWS
+        if (id == null || id == "") { return false; }
+        if (id.StartsWith("task:")) {
+            string taskName = id.Substring(5);
+            if (!TaskScheduler.ValidName(taskName)) { return false; }
+            List<string> args = new List<string>();
+            args.Add("/change");
+            args.Add("/tn");
+            args.Add(taskName);
+            args.Add(enable ? "/enable" : "/disable");
+            ProcessResult res = Process.CaptureSafe("schtasks.exe", args);
+            return res.exitCode == 0;
+        }
+
+        int sep = id.IndexOf("|");
+        if (sep <= 0) { return false; }
+        string kind = id.Substring(0, sep);
+        string name = id.Substring(sep + 1);
+        nint hive = (kind == "hkcu_run" || kind == "user_folder") ? Registry.Hkcu() : Registry.Hklm();
+        string sub = (kind == "hkcu_run" || kind == "hklm_run")
+            ? "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+            : "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder";
+        nint k = Registry.CreateKey(hive, sub);
+        if (k == 0) { return false; }
+        nint wName = Wide.Of(name);
+        nint bin = NativeMemory.Alloc(12);
+        try {
+            NativeMemory.Fill(bin, 0, 12);
+            Span<byte> b = new Span<byte>(bin, 12);
+            b[0] = (byte)(enable ? 2 : 3);
+            int r = SystemAudit.WinRegSetValueExW(k, wName, 0, Registry.TypeBinary(), bin, 12);
+            return r == 0;
+        } finally {
+            NativeMemory.Free(bin);
+            Wide.Free(wName);
+            Registry.CloseKey(k);
+        }
+        #else
+        return SystemAudit.PosixSetStartupEnabled(id, enable);
+        #endif
+    }
+
+    // 安全删除开机启动入口（绝不卸载软件本体；系统/驱动项硬拦截；启动目录走回收站；注册表自动写备份日志）
+    public static bool DeleteStartupItem(string id, string adviceLevel, ref string message) {
+        #if WINDOWS
+        if (id == null || id == "") {
+            message = "无效的启动项标识";
+            return false;
+        }
+        if (adviceLevel == "keep") {
+            message = "系统/安全/驱动类关键项已锁定，禁止删除";
+            return false;
+        }
+        if (id.StartsWith("task:")) {
+            string taskName = id.Substring(5);
+            if (!TaskScheduler.ValidName(taskName)) {
+                message = "该计划任务名称包含特殊字符，请使用系统任务计划程序处理";
+                return false;
+            }
+            List<string> args = new List<string>();
+            args.Add("/delete");
+            args.Add("/tn");
+            args.Add(taskName);
+            args.Add("/f");
+            ProcessResult res = Process.CaptureSafe("schtasks.exe", args);
+            if (res.exitCode == 0) {
+                message = "已删除计划任务启动项：" + taskName;
+                return true;
+            }
+            message = "删除计划任务失败（系统级任务需管理员权限）";
+            return false;
+        }
+
+        int sep = id.IndexOf("|");
+        if (sep <= 0) {
+            message = "无法解析启动项来源";
+            return false;
+        }
+        string kind = id.Substring(0, sep);
+        string name = id.Substring(sep + 1);
+
+        if (kind == "hkcu_run" || kind == "hklm_run") {
+            nint hive = kind == "hkcu_run" ? Registry.Hkcu() : Registry.Hklm();
+            string runSub = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+            string appSub = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+            nint kRun = Registry.OpenKey(hive, runSub, true);
+            if (kRun == 0) {
+                message = "权限不足，系统全局启动项需以管理员身份运行";
+                return false;
+            }
+            try {
+                string oldCmd = Registry.GetString(kRun, name);
+                SystemAudit.AppendStartupBackup(kind, name, oldCmd);
+                Registry.DeleteValue(kRun, name);
+            } finally {
+                Registry.CloseKey(kRun);
+            }
+            nint kApp = Registry.OpenKey(hive, appSub, true);
+            if (kApp != 0) {
+                try { Registry.DeleteValue(kApp, name); } finally { Registry.CloseKey(kApp); }
+            }
+            message = "已移除自启入口「" + name + "」（原记录已备份，软件本体未受影响）";
+            return true;
+        }
+
+        if (kind == "user_folder" || kind == "common_folder") {
+            string baseDir = kind == "user_folder"
+                ? (Interop.EnvVar("APPDATA") + "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup")
+                : (Interop.EnvVar("ProgramData") + "\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp");
+            string fullPath = baseDir + "\\" + name;
+            if (!File.Exists(fullPath)) {
+                message = "启动快捷方式已不存在";
+                return false;
+            }
+            if (!PlatformFs.MoveToRecycleBin(fullPath)) {
+                message = "移除启动快捷方式失败（系统公用目录需管理员权限）";
+                return false;
+            }
+            nint hive = kind == "user_folder" ? Registry.Hkcu() : Registry.Hklm();
+            nint kApp = Registry.OpenKey(hive, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder", true);
+            if (kApp != 0) {
+                try { Registry.DeleteValue(kApp, name); } finally { Registry.CloseKey(kApp); }
+            }
+            message = "已将启动快捷方式「" + name + "」移入回收站（误删可随时还原）";
+            return true;
+        }
+
+        message = "不支持的启动项类型";
+        return false;
+        #else
+        return SystemAudit.PosixDeleteStartupItem(id, adviceLevel, ref message);
+        #endif
+    }
+
+    private static void AppendStartupBackup(string kind, string name, string command) {
+        try {
+            string dir = PlatformPaths.AppDataDir();
+            if (!Directory.Exists(dir)) { Directory.CreateDirectoryRecursive(dir); }
+            string logPath = PlatformPaths.Combine(dir, "startup_backup.log");
+            string line = Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + " | " + kind + " | " + name + " | " + command + "\n";
+            File.AppendAllText(logPath, line);
+        } catch (Exception) { }
+    }
+
+    // 获取合并分组后的内存 Top 20 进程
+    public static List<ProcessMemoryItem> TopMemoryProcesses() {
+        List<int> pids = new List<int>();
+        List<string> names = new List<string>();
+        PlatformProcess.ListRunningProcesses(pids, names);
+        Dictionary<string, ProcessMemoryItem> grouped = new Dictionary<string, ProcessMemoryItem>();
+
+        for (int i = 0; i < pids.Count; i = i + 1) {
+            int pid = pids[i];
+            if (pid <= 4) { continue; }
+            long mem = PlatformProcess.GetProcessMemoryBytes(pid);
+            if (mem <= 0) { continue; }
+            string pname = names[i];
+            string key = pname.ToLower();
+            if (key.EndsWith(".exe")) { key = key.Substring(0, key.Length - 4); }
+            ProcessMemoryItem grp;
+            if (!grouped.TryGetValue(key, out grp)) {
+                grp = new ProcessMemoryItem();
+                grp.name = pname;
+                SystemAudit.ClassifyProcess(key, grp);
+                grouped[key] = grp;
+            }
+            grp.instanceCount = grp.instanceCount + 1;
+            grp.memoryBytes = grp.memoryBytes + mem;
+            if (grp.exePath == "") {
+                grp.exePath = PlatformProcess.GetProcessExePath(pid);
+            }
+        }
+
+        List<ProcessMemoryItem> list = new List<ProcessMemoryItem>();
+        foreach (ProcessMemoryItem v in grouped.Values) {
+            list.Add(v);
+        }
+        // 降序排列取前 20
+        for (int i = 0; i < list.Count; i = i + 1) {
+            int maxIdx = i;
+            for (int j = i + 1; j < list.Count; j = j + 1) {
+                if (list[j].memoryBytes > list[maxIdx].memoryBytes) { maxIdx = j; }
+            }
+            if (maxIdx != i) {
+                ProcessMemoryItem tmp = list[i];
+                list[i] = list[maxIdx];
+                list[maxIdx] = tmp;
+            }
+        }
+        List<ProcessMemoryItem> top20 = new List<ProcessMemoryItem>();
+        int lim = list.Count > 20 ? 20 : list.Count;
+        for (int i = 0; i < lim; i = i + 1) { top20.Add(list[i]); }
+        return top20;
+    }
+
+    private static void ClassifyProcess(string lowerName, ProcessMemoryItem item) {
+        #if !WINDOWS
+        // macOS / Linux 的系统组件：init 与内核线程、D-Bus、显示服务器与桌面壳、音频服务、macOS 的窗口与文件管理
+        if (lowerName.StartsWith("systemd") || lowerName.StartsWith("kworker") || lowerName == "kthreadd"
+            || lowerName.StartsWith("ksoftirqd") || lowerName.StartsWith("jbd2") || lowerName == "dbus-daemon"
+            || lowerName == "dbus-broker" || lowerName == "init" || lowerName == "launchd" || lowerName == "kernel_task"
+            || lowerName == "xorg" || lowerName == "xwayland" || lowerName == "wayland" || lowerName == "gnome-shell"
+            || lowerName == "kwin_wayland" || lowerName == "windowserver" || lowerName == "finder" || lowerName == "dock"
+            || lowerName == "loginwindow" || lowerName == "pipewire" || lowerName == "wireplumber" || lowerName == "pulseaudio") {
+            item.kind = "system";
+            item.friendlyName = "系统组件";
+            return;
+        }
+        #endif
+        if (lowerName == "svchost" || lowerName == "dwm" || lowerName == "csrss" || lowerName == "explorer"
+            || lowerName == "msmpeng" || lowerName == "audiodg" || lowerName == "lsass" || lowerName == "services") {
+            item.kind = "system";
+            item.friendlyName = "Windows 系统组件";
+            return;
+        }
+        if (lowerName.Contains("chrome") || lowerName.Contains("msedge") || lowerName.Contains("firefox")) {
+            item.kind = "closable";
+            item.friendlyName = "浏览器进程";
+            return;
+        }
+        if (lowerName.Contains("wechat") || lowerName.Contains("weixin") || lowerName == "qq") {
+            item.kind = "closable";
+            item.friendlyName = "社交聊天客户端";
+            return;
+        }
+        if (lowerName.Contains("code") || lowerName.Contains("idea") || lowerName.Contains("devenv") || lowerName.Contains("docker")) {
+            item.kind = "closable";
+            item.friendlyName = "开发/容器工具";
+            return;
+        }
+        item.kind = "unknown";
+        item.friendlyName = item.name;
+    }
+
+    // 虚拟内存 Pagefile 一致性诊断
+    public static PagefileReport CheckPagefile() {
+        PagefileReport rep = new PagefileReport();
+        #if WINDOWS
+        nint k = Registry.OpenKey(Registry.Hklm(), "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", false);
+        if (k != 0) {
+            string cfg = Registry.GetString(k, "PagingFiles");
+            if (cfg == "") {
+                List<RegistryValue> vals = Registry.EnumValues(k);
+                for (int vi = 0; vi < vals.Count; vi = vi + 1) {
+                    if (vals[vi].name.ToLower() == "pagingfiles" && vals[vi].data != null && vals[vi].data.Length >= 2) {
+                        byte[] raw = vals[vi].data;
+                        int wlen = raw.Length / 2;
+                        nint buf = NativeMemory.Alloc(raw.Length + 2);
+                        try {
+                            NativeMemory.Fill(buf, 0, raw.Length + 2);
+                            Span<byte> sp = new Span<byte>(buf, raw.Length);
+                            for (int bi = 0; bi < raw.Length; bi = bi + 1) { sp[bi] = raw[bi]; }
+                            StringBuilder msb = new StringBuilder();
+                            int segStart = 0;
+                            for (int wi = 0; wi < wlen; wi = wi + 1) {
+                                int ch = (raw[wi * 2] & 255) | ((raw[wi * 2 + 1] & 255) << 8);
+                                if (ch == 0) {
+                                    if (wi > segStart) {
+                                        string part = Wide.Read(buf + segStart * 2).Trim();
+                                        if (part != "") {
+                                            if (msb.ToString() != "") { msb.Append("; "); }
+                                            msb.Append(part);
+                                        }
+                                    }
+                                    segStart = wi + 1;
+                                }
+                            }
+                            cfg = msb.ToString();
+                        } finally {
+                            NativeMemory.Free(buf);
+                        }
+                        break;
+                    }
+                }
+            }
+            Registry.CloseKey(k);
+            rep.configuredText = cfg == "" ? "(未读取到配置)" : cfg;
+            if (cfg.Contains("?:\\pagefile.sys")) {
+                rep.autoManaged = true;
+            } else {
+                rep.autoManaged = false;
+            }
+        }
+        List<string> args = new List<string>();
+        args.Add("-NoProfile");
+        args.Add("-Command");
+        args.Add("Get-CimInstance Win32_PageFileUsage | ForEach-Object { \"$($_.Name)|$($_.AllocatedBaseSize)\" }");
+        ProcessResult pr = Process.CaptureSafe("powershell.exe", args, 8000);
+        if (pr != null && pr.lines != null) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < pr.lines.Count; i = i + 1) {
+                string ln = pr.lines[i].Trim();
+                if (ln == "") { continue; }
+                int bar = ln.IndexOf("|");
+                if (bar > 0) {
+                    string p = ln.Substring(0, bar);
+                    string mbStr = ln.Substring(bar + 1);
+                    if (sb.ToString() != "") { sb.Append("; "); }
+                    sb.Append(p + " (" + mbStr + " MB)");
+                    long mb = 0;
+                    for (int c = 0; c < mbStr.Length; c = c + 1) {
+                        int ch = mbStr[c] & 255;
+                        if (ch >= 48 && ch <= 57) { mb = mb * 10L + (long)(ch - 48); }
+                    }
+                    rep.activeTotalMb = rep.activeTotalMb + mb;
+                }
+            }
+            rep.activeText = sb.ToString();
+        }
+        if (rep.activeText == "") {
+            rep.activeText = "无活动页面文件";
+            rep.issues.Add("当前未检测到活动的虚拟内存页面文件，可能导致大型软件崩溃。");
+        }
+        #else
+        SystemAudit.PosixCheckPagefile(rep);
+        #endif
+        return rep;
+    }
+}

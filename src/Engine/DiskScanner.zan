@@ -1,0 +1,695 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using System.Threading;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+// 磁盘扫描引擎：
+// 1. 使用 PlatformFs.FastListDir（FindFirstFileExW + LARGE_FETCH）高速枚举目录，
+//    无需管理员即可获得精确字节数、重解析点属性，并自动跳过 Junction/Symlink 防止重复统计；
+// 2. 对带 SPARSE_FILE 标志的特殊大文件（如 VHDX/虚拟机镜像）读取真实磁盘占用 GetAllocatedFileSize；
+// 3. 限制最大树深(4)和每层 Top 30（其余归并“其他”），并支持本地 JSON 缓存秒开回显。
+public class DiskScanner {
+    public const int MAX_DEPTH = 4;
+    public const int TOP_N = 30;
+    public const int WORKER_THREADS = 8;
+
+    public static string AppDataDir() {
+        return PlatformPaths.AppDataDir();
+    }
+
+    public static string FormatBytes(long bytes) {
+        if (bytes < 0) { bytes = 0; }
+        if (bytes < 1024L) { return Convert.ToString(bytes) + " B"; }
+        if (bytes < 1048576L) {
+            long kb10 = bytes * 10L / 1024L;
+            return Convert.ToString(kb10 / 10L) + "." + Convert.ToString(kb10 % 10L) + " KB";
+        }
+        if (bytes < 1073741824L) {
+            long mb10 = bytes * 10L / 1048576L;
+            return Convert.ToString(mb10 / 10L) + "." + Convert.ToString(mb10 % 10L) + " MB";
+        }
+        long gb100 = bytes * 100L / 1073741824L;
+        long whole = gb100 / 100L;
+        long frac = gb100 % 100L;
+        string fracStr = frac < 10L ? "0" + Convert.ToString(frac) : Convert.ToString(frac);
+        return Convert.ToString(whole) + "." + fracStr + " GB";
+    }
+
+    // 并行极速扫描指定目录或盘符根路径：
+    // 1. 先轻量展开前两层目录形成均衡任务列表（避免单个大目录如 C:\Users 或 C:\Windows 独占单核）；
+    // 2. 启动 8 线程工作窃取池并发扫描各子树，到达 maxDepth 后直走 PlatformFs.FastMeasureSubtree 零分配累加；
+    // 3. 按时间节流（>=150ms）回调进度，不轰炸 UI 线程。
+    public static ScanNode Scan(string rootPath, int maxDepth, CancellationToken token, Action<ScanProgress> onProgress) {
+        string clean = PlatformPaths.Native(rootPath);
+        if (clean.EndsWith(PlatformPaths.Separator()) && !PlatformPaths.IsRoot(clean)) {
+            clean = clean.Substring(0, clean.Length - PlatformPaths.Separator().Length);
+        }
+        ScanProgress prog = new ScanProgress();
+        prog.phase = "scanning";
+        prog.currentPath = clean;
+        object progSync = new object();
+        long[] lastReportMs = new long[1];
+        lastReportMs[0] = DateTime.GetCurrentUnixMilliseconds();
+
+        // 若 maxDepth <= 1 或目录极小，直接快速扫描；否则用二级任务拆分 + 8 线程并发
+        ScanNode root = DiskScanner.ScanParallelRoot(clean, maxDepth, token, prog, progSync, lastReportMs, onProgress);
+        prog.done = true;
+        prog.phase = "done";
+        if (onProgress != null) { onProgress(prog); }
+        return root;
+    }
+
+    private static void ReportProgressThrottled(
+        ScanProgress prog, object progSync, long[] lastReportMs,
+        string path, long addBytes, long addFiles, Action<ScanProgress> onProgress) {
+        ScanProgress snap = null;
+        lock (progSync) {
+            prog.bytesScanned = prog.bytesScanned + addBytes;
+            prog.filesScanned = prog.filesScanned + addFiles;
+            if (onProgress != null) {
+                long now = DateTime.GetCurrentUnixMilliseconds();
+                if (now - lastReportMs[0] >= 150L) {
+                    lastReportMs[0] = now;
+                    prog.currentPath = path;
+                    snap = new ScanProgress();
+                    snap.phase = prog.phase;
+                    snap.currentPath = prog.currentPath;
+                    snap.bytesScanned = prog.bytesScanned;
+                    snap.filesScanned = prog.filesScanned;
+                    snap.done = prog.done;
+                }
+            }
+        }
+        if (snap != null && onProgress != null) { onProgress(snap); }
+    }
+
+    private static ScanNode MakeReparseStub(string childName, string childPath) {
+        ScanNode lnk = new ScanNode();
+        lnk.name = childName;
+        lnk.path = childPath;
+        lnk.isDir = true;
+        lnk.isReparse = true;
+        lnk.size = 0;
+        #if WINDOWS
+        lnk.friendlyName = "目录联接点 (已搬家/链接)";
+        lnk.description = "指向其他位置的重解析点，不计入当前盘占用。";
+        #else
+        lnk.friendlyName = "链接或挂载点 (已搬家/挂载)";
+        lnk.description = "符号链接，或挂在这里的另一个卷，不计入本卷占用。";
+        #endif
+        lnk.category = NodeCategory.SystemFile;
+        lnk.safety = SafetyLevel.Keep;
+        return lnk;
+    }
+
+    private static ScanNode ScanParallelRoot(
+        string rootDir,
+        int maxDepth,
+        CancellationToken token,
+        ScanProgress prog,
+        object progSync,
+        long[] lastReportMs,
+        Action<ScanProgress> onProgress) {
+        ScanNode root = new ScanNode();
+        root.path = rootDir;
+        root.name = DiskScanner.BaseName(rootDir);
+        root.isDir = true;
+
+        int rootAttrs = PlatformFs.GetFileAttrs(rootDir);
+        if (rootAttrs != -1 && (rootAttrs & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) {
+            root.isReparse = true;
+        #if WINDOWS
+            root.friendlyName = "目录联接点 (已跳过防循环)";
+            root.description = "此目录是指向其他位置的 NTFS 联接点或符号链接，不重复计入本盘占用。";
+        #else
+            root.friendlyName = "链接或挂载点 (已跳过防循环)";
+            root.description = "此目录是符号链接或另一个卷的挂载点，不重复计入本卷占用。";
+        #endif
+            root.category = NodeCategory.SystemFile;
+            root.safety = SafetyLevel.Keep;
+            return root;
+        }
+        if (token != null && token.IsCancellationRequested) { return root; }
+
+        // 第一层枚举
+        List<string> rNames = new List<string>();
+        List<long> rSizes = new List<long>();
+        List<int> rAttrs = new List<int>();
+        List<long> rTicks = new List<long>();
+        PlatformFs.FastListDir(rootDir, rNames, rSizes, rAttrs, rTicks);
+
+        string rPrefix = (rootDir.EndsWith(PlatformPaths.Separator()) ? rootDir : rootDir + PlatformPaths.Separator());
+        List<ScanNode> rootChildren = new List<ScanNode>();
+        List<ScanNode> level1Dirs = new List<ScanNode>();
+        long rootDirectBytes = 0L;
+        int rootDirectFiles = 0;
+        long rMedia = 0L;
+        long rDoc = 0L;
+        long rArch = 0L;
+        long rCache = 0L;
+
+        for (int i = 0; i < rNames.Count; i = i + 1) {
+            string cname = rNames[i];
+            int attrs = rAttrs[i];
+            long sz = rSizes[i];
+            string cpath = rPrefix + cname;
+            bool isDir = (attrs & PlatformFs.FILE_ATTR_DIRECTORY) != 0;
+            bool isReparse = (attrs & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0;
+
+            if (isDir) {
+                if (isReparse) {
+                    rootChildren.Add(DiskScanner.MakeReparseStub(cname, cpath));
+                } else {
+                    ScanNode d1 = new ScanNode();
+                    d1.name = cname;
+                    d1.path = cpath;
+                    d1.isDir = true;
+                    rootChildren.Add(d1);
+                    level1Dirs.Add(d1);
+                }
+            } else {
+                if ((attrs & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0 && sz > 0L) {
+                    sz = PlatformFs.GetAllocatedFileSize(cpath, sz);
+                }
+                rootDirectBytes = rootDirectBytes + sz;
+                rootDirectFiles = rootDirectFiles + 1;
+                int grp = KnowledgeBase.ExtGroup(cname);
+                if (grp == 1) { rMedia = rMedia + sz; }
+                else if (grp == 2) { rDoc = rDoc + sz; }
+                else if (grp == 3) { rArch = rArch + sz; }
+                else if (grp == 4) { rCache = rCache + sz; }
+                if (maxDepth > 0 && sz >= 1048576L) {
+                    ScanNode fn = new ScanNode();
+                    fn.name = cname;
+                    fn.path = cpath;
+                    fn.isDir = false;
+                    fn.size = sz;
+                    fn.fileCount = 1;
+                    KnowledgeHit fhit = KnowledgeBase.Classify(cpath);
+                    if (fhit != null) {
+                        fn.category = fhit.category;
+                        fn.safety = fhit.safety;
+                        fn.friendlyName = fhit.friendlyName;
+                        fn.description = fhit.description;
+                    }
+                    rootChildren.Add(fn);
+                }
+            }
+        }
+        DiskScanner.ReportProgressThrottled(prog, progSync, lastReportMs, rootDir, rootDirectBytes, (long)rootDirectFiles, onProgress);
+
+        // 展开第二层（轻量列出 level1Dirs 的直接子项），生成细粒度并行任务队列
+        List<ScanNode> workTargets = new List<ScanNode>();
+        List<int> workDepths = new List<int>();
+        List<List<ScanNode>> l1ChildLists = new List<List<ScanNode>>();
+        List<long> l1DirectBytes = new List<long>();
+        List<int> l1DirectFiles = new List<int>();
+        List<long> l1Media = new List<long>();
+        List<long> l1Doc = new List<long>();
+        List<long> l1Arch = new List<long>();
+        List<long> l1Cache = new List<long>();
+
+        for (int i = 0; i < level1Dirs.Count; i = i + 1) {
+            ScanNode d1 = level1Dirs[i];
+            List<ScanNode> cList = new List<ScanNode>();
+            long dBytes = 0L;
+            int dFiles = 0;
+            long dm = 0L; long dd = 0L; long da = 0L; long dc = 0L;
+
+            if (maxDepth <= 1) {
+                workTargets.Add(d1);
+                workDepths.Add(1);
+            } else {
+                List<string> sNames = new List<string>();
+                List<long> sSizes = new List<long>();
+                List<int> sAttrs = new List<int>();
+                List<long> sTicks = new List<long>();
+                PlatformFs.FastListDir(d1.path, sNames, sSizes, sAttrs, sTicks);
+                string sPref = (d1.path.EndsWith(PlatformPaths.Separator()) ? d1.path : d1.path + PlatformPaths.Separator());
+                for (int j = 0; j < sNames.Count; j = j + 1) {
+                    string sn = sNames[j];
+                    int sa = sAttrs[j];
+                    long ssz = sSizes[j];
+                    string sp = sPref + sn;
+                    bool isD = (sa & PlatformFs.FILE_ATTR_DIRECTORY) != 0;
+                    bool isR = (sa & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0;
+                    if (isD) {
+                        if (isR) {
+                            cList.Add(DiskScanner.MakeReparseStub(sn, sp));
+                        } else {
+                            ScanNode d2 = new ScanNode();
+                            d2.name = sn;
+                            d2.path = sp;
+                            d2.isDir = true;
+                            cList.Add(d2);
+                            workTargets.Add(d2);
+                            workDepths.Add(2);
+                        }
+                    } else {
+                        if ((sa & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0 && ssz > 0L) {
+                            ssz = PlatformFs.GetAllocatedFileSize(sp, ssz);
+                        }
+                        dBytes = dBytes + ssz;
+                        dFiles = dFiles + 1;
+                        int grp = KnowledgeBase.ExtGroup(sn);
+                        if (grp == 1) { dm = dm + ssz; }
+                        else if (grp == 2) { dd = dd + ssz; }
+                        else if (grp == 3) { da = da + ssz; }
+                        else if (grp == 4) { dc = dc + ssz; }
+                        if (ssz >= 1048576L) {
+                            ScanNode fn = new ScanNode();
+                            fn.name = sn;
+                            fn.path = sp;
+                            fn.isDir = false;
+                            fn.size = ssz;
+                            fn.fileCount = 1;
+                            KnowledgeHit fhit = KnowledgeBase.Classify(sp);
+                            if (fhit != null) {
+                                fn.category = fhit.category;
+                                fn.safety = fhit.safety;
+                                fn.friendlyName = fhit.friendlyName;
+                                fn.description = fhit.description;
+                            }
+                            cList.Add(fn);
+                        }
+                    }
+                }
+            }
+            l1ChildLists.Add(cList);
+            l1DirectBytes.Add(dBytes);
+            l1DirectFiles.Add(dFiles);
+            l1Media.Add(dm);
+            l1Doc.Add(dd);
+            l1Arch.Add(da);
+            l1Cache.Add(dc);
+        }
+
+        // 8 线程工作窃取池并行扫完全部 workTargets
+        int jobCount = workTargets.Count;
+        if (jobCount > 0) {
+            int workers = jobCount < DiskScanner.WORKER_THREADS ? jobCount : DiskScanner.WORKER_THREADS;
+            object qSync = new object();
+            int[] qState = new int[2]; // [0]=nextIdx, [1]=activeWorkers
+            qState[0] = 0;
+            qState[1] = workers;
+
+            for (int w = 0; w < workers; w = w + 1) {
+                Thread.Start(() => {
+                    while (true) {
+                        int idx = -1;
+                        lock (qSync) {
+                            if (qState[0] < jobCount) {
+                                idx = qState[0];
+                                qState[0] = qState[0] + 1;
+                            }
+                        }
+                        if (idx < 0) { break; }
+                        if (token != null && token.IsCancellationRequested) { break; }
+                        ScanNode target = workTargets[idx];
+                        int dep = workDepths[idx];
+                        DiskScanner.PopulateSubtree(target, dep, maxDepth, token, prog, progSync, lastReportMs, onProgress);
+                    }
+                    lock (qSync) {
+                        qState[1] = qState[1] - 1;
+                    }
+                });
+            }
+
+            while (true) {
+                int rem = 0;
+                lock (qSync) { rem = qState[1]; }
+                if (rem <= 0) { break; }
+                Thread.Sleep(12);
+            }
+        }
+
+        // 汇总 level1Dirs 与 root
+        long rootTotalBytes = rootDirectBytes;
+        int rootTotalFiles = rootDirectFiles;
+        for (int i = 0; i < level1Dirs.Count; i = i + 1) {
+            ScanNode d1 = level1Dirs[i];
+            if (maxDepth > 1) {
+                List<ScanNode> cList = l1ChildLists[i];
+                long sumB = l1DirectBytes[i];
+                int sumF = l1DirectFiles[i];
+                for (int j = 0; j < cList.Count; j = j + 1) {
+                    if (cList[j].isDir) {
+                        sumB = sumB + cList[j].size;
+                        sumF = sumF + cList[j].fileCount;
+                    }
+                }
+                d1.size = sumB;
+                d1.fileCount = sumF;
+                DiskScanner.ClassifyAndFinalize(d1, cList, true, l1Media[i], l1Doc[i], l1Arch[i], l1Cache[i]);
+            }
+            rootTotalBytes = rootTotalBytes + d1.size;
+            rootTotalFiles = rootTotalFiles + d1.fileCount;
+        }
+
+        root.size = rootTotalBytes;
+        root.fileCount = rootTotalFiles;
+        DiskScanner.ClassifyAndFinalize(root, rootChildren, maxDepth > 0, rMedia, rDoc, rArch, rCache);
+        return root;
+    }
+
+    private static void PopulateSubtree(
+        ScanNode node,
+        int depth,
+        int maxDepth,
+        CancellationToken token,
+        ScanProgress prog,
+        object progSync,
+        long[] lastReportMs,
+        Action<ScanProgress> onProgress) {
+        if (token != null && token.IsCancellationRequested) { return; }
+
+        // 到达最大展开深度：直接调用零分配高速 PlatformFs.FastMeasureSubtree！
+        if (depth >= maxDepth) {
+            long[] bf = new long[2];
+            PlatformFs.FastMeasureSubtree(node.path, 0L, token, bf);
+            node.size = bf[0];
+            node.fileCount = (int)(bf[1] > 2000000000L ? 2000000000L : bf[1]);
+            node.hasChildren = bf[1] > 0L;
+            KnowledgeHit kh = KnowledgeBase.Classify(node.path);
+            if (kh != null) {
+                node.category = kh.category;
+                node.safety = kh.safety;
+                node.friendlyName = kh.friendlyName;
+                node.description = kh.description;
+            }
+            DiskScanner.ReportProgressThrottled(prog, progSync, lastReportMs, node.path, bf[0], bf[1], onProgress);
+            return;
+        }
+
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrsList = new List<int>();
+        List<long> ticks = new List<long>();
+        PlatformFs.FastListDir(node.path, names, sizes, attrsList, ticks);
+
+        long totalBytes = 0L;
+        long directBytes = 0L;
+        long mediaBytes = 0L;
+        long docBytes = 0L;
+        long archiveBytes = 0L;
+        long cacheBytes = 0L;
+        int files = 0;
+        int directFiles = 0;
+        List<ScanNode> children = new List<ScanNode>();
+
+        string prefix = (node.path.EndsWith(PlatformPaths.Separator()) ? node.path : node.path + PlatformPaths.Separator());
+        for (int i = 0; i < names.Count; i = i + 1) {
+            if (token != null && token.IsCancellationRequested) { break; }
+            string childName = names[i];
+            int attrs = attrsList[i];
+            long sz = sizes[i];
+            string childPath = prefix + childName;
+            bool isDir = (attrs & PlatformFs.FILE_ATTR_DIRECTORY) != 0;
+            bool isReparse = (attrs & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0;
+
+            if (isDir) {
+                if (isReparse) {
+                    children.Add(DiskScanner.MakeReparseStub(childName, childPath));
+                } else {
+                    ScanNode sub = new ScanNode();
+                    sub.name = childName;
+                    sub.path = childPath;
+                    sub.isDir = true;
+                    DiskScanner.PopulateSubtree(sub, depth + 1, maxDepth, token, prog, progSync, lastReportMs, onProgress);
+                    totalBytes = totalBytes + sub.size;
+                    files = files + sub.fileCount;
+                    children.Add(sub);
+                }
+            } else {
+                if ((attrs & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0 && sz > 0L) {
+                    sz = PlatformFs.GetAllocatedFileSize(childPath, sz);
+                }
+                totalBytes = totalBytes + sz;
+                directBytes = directBytes + sz;
+                files = files + 1;
+                directFiles = directFiles + 1;
+
+                int grp = KnowledgeBase.ExtGroup(childName);
+                if (grp == 1) { mediaBytes = mediaBytes + sz; }
+                else if (grp == 2) { docBytes = docBytes + sz; }
+                else if (grp == 3) { archiveBytes = archiveBytes + sz; }
+                else if (grp == 4) { cacheBytes = cacheBytes + sz; }
+
+                if (sz >= 1048576L) {
+                    ScanNode fn = new ScanNode();
+                    fn.name = childName;
+                    fn.path = childPath;
+                    fn.isDir = false;
+                    fn.size = sz;
+                    fn.fileCount = 1;
+                    KnowledgeHit fhit = KnowledgeBase.Classify(childPath);
+                    if (fhit != null) {
+                        fn.category = fhit.category;
+                        fn.safety = fhit.safety;
+                        fn.friendlyName = fhit.friendlyName;
+                        fn.description = fhit.description;
+                    }
+                    children.Add(fn);
+                }
+            }
+        }
+
+        if (directFiles > 0) {
+            DiskScanner.ReportProgressThrottled(prog, progSync, lastReportMs, node.path, directBytes, (long)directFiles, onProgress);
+        }
+        node.size = totalBytes;
+        node.fileCount = files;
+        DiskScanner.ClassifyAndFinalize(node, children, true, mediaBytes, docBytes, archiveBytes, cacheBytes);
+    }
+
+    private static void ClassifyAndFinalize(
+        ScanNode node,
+        List<ScanNode> children,
+        bool keepChildren,
+        long mediaBytes,
+        long docBytes,
+        long archiveBytes,
+        long cacheBytes) {
+        KnowledgeHit hit = KnowledgeBase.Classify(node.path);
+        if (hit == null) {
+            hit = KnowledgeBase.ClassifyByProfile(node.size, mediaBytes, docBytes, archiveBytes, cacheBytes);
+        }
+        node.category = hit.category;
+        node.safety = hit.safety;
+        node.friendlyName = hit.friendlyName;
+        node.description = hit.description;
+
+        if (keepChildren && children.Count > 0) {
+            DiskScanner.SortDesc(children);
+            if (children.Count > DiskScanner.TOP_N) {
+                long othersSize = 0;
+                int othersCount = 0;
+                List<ScanNode> trimmed = new List<ScanNode>();
+                for (int i = 0; i < children.Count; i = i + 1) {
+                    if (i < DiskScanner.TOP_N) {
+                        trimmed.Add(children[i]);
+                    } else {
+                        othersSize = othersSize + children[i].size;
+                        othersCount = othersCount + 1;
+                    }
+                }
+                if (othersCount > 0) {
+                    ScanNode other = new ScanNode();
+                    other.name = "其他 (" + Convert.ToString(othersCount) + " 项)";
+                    other.path = node.path + "::__others__";
+                    other.size = othersSize;
+                    other.isDir = false;
+                    other.category = NodeCategory.Other;
+                    other.safety = SafetyLevel.Keep;
+                    other.friendlyName = "其余较小的项目汇总";
+                    other.description = "为保持树图清晰，将体积排在 30 名之后的零散项合并显示。";
+                    trimmed.Add(other);
+                }
+                node.children = trimmed;
+            } else {
+                node.children = children;
+            }
+        }
+    }
+
+    private static string BaseName(string p) {
+        if (p == null || p == "") { return ""; }
+        string s = PlatformPaths.Native(p);
+        if (PlatformPaths.IsRoot(s)) { return s; }
+        int idx = s.LastIndexOf(PlatformPaths.Separator());
+        if (idx >= 0 && idx < s.Length - 1) { return s.Substring(idx + 1); }
+        return s;
+    }
+
+    private static void SortDesc(List<ScanNode> list) {
+        int n = list.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            int maxIdx = i;
+            for (int j = i + 1; j < n; j = j + 1) {
+                if (list[j].size > list[maxIdx].size) { maxIdx = j; }
+            }
+            if (maxIdx != i) {
+                ScanNode tmp = list[i];
+                list[i] = list[maxIdx];
+                list[maxIdx] = tmp;
+            }
+        }
+    }
+
+    // 缓存持久化：把扫描结果保存为 JSON，下次打开直接回显
+    public static string CacheFilePath(string driveName) {
+        return PlatformPaths.Combine(DiskScanner.AppDataDir(), "scan-cache-" + PlatformPaths.CacheKeyFor(driveName) + ".json");
+    }
+
+    // 计算整棵扫描树的 6 类空间占用统计（严格守恒：6 类之和 = root.size）
+    public static CategoryBreakdown ComputeBreakdown(ScanNode root) {
+        CategoryBreakdown b = new CategoryBreakdown();
+        if (root == null || root.size <= 0) { return b; }
+        DiskScanner.AccumulateBreakdown(root, NodeCategory.Other, b);
+        b.totalBytes = b.systemBytes + b.softwareBytes + b.cacheBytes
+            + b.personalBytes + b.systemFileBytes + b.otherBytes;
+        return b;
+    }
+
+    private static void AddCategoryBytes(CategoryBreakdown b, NodeCategory cat, long bytes) {
+        if (bytes <= 0) { return; }
+        if (cat == NodeCategory.System) { b.systemBytes = b.systemBytes + bytes; }
+        else if (cat == NodeCategory.Software) { b.softwareBytes = b.softwareBytes + bytes; }
+        else if (cat == NodeCategory.Cache) { b.cacheBytes = b.cacheBytes + bytes; }
+        else if (cat == NodeCategory.Personal) { b.personalBytes = b.personalBytes + bytes; }
+        else if (cat == NodeCategory.SystemFile) { b.systemFileBytes = b.systemFileBytes + bytes; }
+        else { b.otherBytes = b.otherBytes + bytes; }
+    }
+
+    private static void AccumulateBreakdown(ScanNode node, NodeCategory inherited, CategoryBreakdown b) {
+        if (node == null || node.size <= 0) { return; }
+        NodeCategory effective = node.category != NodeCategory.Other ? node.category : inherited;
+        if (node.children == null || node.children.Count == 0) {
+            DiskScanner.AddCategoryBytes(b, effective, node.size);
+            return;
+        }
+        long childSum = 0;
+        for (int i = 0; i < node.children.Count; i = i + 1) {
+            ScanNode ch = node.children[i];
+            if (ch != null && ch.size > 0) {
+                childSum = childSum + ch.size;
+                DiskScanner.AccumulateBreakdown(ch, effective, b);
+            }
+        }
+        long rem = node.size - childSum;
+        if (rem > 0) {
+            DiskScanner.AddCategoryBytes(b, effective, rem);
+        }
+    }
+
+    // 格式化缓存相对时间（如「扫描于 7 天前 · 上次结果」）
+    public static string FormatRelativeTime(long savedAtSec, long nowSec) {
+        if (savedAtSec <= 0) { return "上次扫描结果"; }
+        long diff = nowSec - savedAtSec;
+        if (diff < 60L) { return "扫描于 刚刚 · 上次结果"; }
+        if (diff < 3600L) { return "扫描于 " + Convert.ToString(diff / 60L) + " 分钟前 · 上次结果"; }
+        if (diff < 86400L) { return "扫描于 " + Convert.ToString(diff / 3600L) + " 小时前 · 上次结果"; }
+        return "扫描于 " + Convert.ToString(diff / 86400L) + " 天前 · 上次结果";
+    }
+
+    public static void SaveCache(string driveName, ScanNode root) {
+        if (root == null) { return; }
+        long nowSec = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+        JsonValue doc = JsonValue.NewObject();
+        doc.PutStr("drive", driveName);
+        doc.PutStr("savedAtSec", Convert.ToString(nowSec));
+        doc.PutInt("savedAtMs", (int)nowSec);
+        doc.Put("tree", DiskScanner.NodeToJson(root));
+        File.WriteAllText(DiskScanner.CacheFilePath(driveName), doc.ToJson());
+    }
+
+    public static CachedScanResult LoadCacheWithMeta(string driveName) {
+        string path = DiskScanner.CacheFilePath(driveName);
+        if (!File.Exists(path)) { return null; }
+        string txt = File.ReadAllText(path);
+        if (txt == null || txt == "") { return null; }
+        JsonValue doc = JsonValue.Parse(txt);
+        if (doc == null) { return null; }
+        JsonValue tree = doc.Get("tree");
+        if (tree == null) { return null; }
+        CachedScanResult res = new CachedScanResult();
+        res.root = DiskScanner.JsonToNode(tree);
+        long sec = DiskScanner.JLong(doc, "savedAtSec");
+        if (sec <= 0) { sec = (long)doc.Int("savedAtMs", 0); }
+        res.savedAtSec = sec;
+        return res;
+    }
+
+    public static ScanNode LoadCache(string driveName) {
+        CachedScanResult res = DiskScanner.LoadCacheWithMeta(driveName);
+        return res != null ? res.root : null;
+    }
+
+    private static JsonValue NodeToJson(ScanNode n) {
+        JsonValue o = JsonValue.NewObject();
+        o.PutStr("name", n.name);
+        o.PutStr("path", n.path);
+        o.PutStr("size", Convert.ToString(n.size));
+        o.PutBool("isDir", n.isDir);
+        o.PutBool("isReparse", n.isReparse);
+        o.PutBool("hasChildren", n.hasChildren);
+        o.PutInt("fileCount", n.fileCount);
+        o.PutInt("cat", (int)n.category);
+        o.PutInt("safety", (int)n.safety);
+        o.PutStr("friendly", n.friendlyName);
+        o.PutStr("desc", n.description);
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < n.children.Count; i = i + 1) {
+            arr.Append(DiskScanner.NodeToJson(n.children[i]));
+        }
+        o.Put("children", arr);
+        return o;
+    }
+
+    private static string JStr(JsonValue o, string k, string fb) {
+        if (o == null) { return fb; }
+        string s = o.Str(k, fb);
+        return s == null ? fb : s;
+    }
+
+    private static long JLong(JsonValue o, string k) {
+        string s = DiskScanner.JStr(o, k, "0");
+        long val = 0;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int ch = s[i] & 255;
+            if (ch >= 48 && ch <= 57) {
+                val = val * 10L + (long)(ch - 48);
+            }
+        }
+        return val;
+    }
+
+    private static ScanNode JsonToNode(JsonValue o) {
+        ScanNode n = new ScanNode();
+        n.name = DiskScanner.JStr(o, "name", "");
+        n.path = DiskScanner.JStr(o, "path", "");
+        n.size = DiskScanner.JLong(o, "size");
+        n.isDir = o.Bool("isDir", false);
+        n.isReparse = o.Bool("isReparse", false);
+        n.hasChildren = o.Bool("hasChildren", false);
+        n.fileCount = o.Int("fileCount", 0);
+        n.category = (NodeCategory)o.Int("cat", 5);
+        n.safety = (SafetyLevel)o.Int("safety", 2);
+        n.friendlyName = DiskScanner.JStr(o, "friendly", "");
+        n.description = DiskScanner.JStr(o, "desc", "");
+        JsonValue arr = o.Get("children");
+        if (arr != null && arr.items != null) {
+            int c = arr.items.Count;
+            for (int i = 0; i < c; i = i + 1) {
+                JsonValue child = arr.items[i];
+                if (child != null) { n.children.Add(DiskScanner.JsonToNode(child)); }
+            }
+        }
+        return n;
+    }
+}

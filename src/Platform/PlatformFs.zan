@@ -1,0 +1,986 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Desktop.Management;
+using System.Threading;
+using DiskButler.Models;
+
+namespace DiskButler.Platform;
+
+// 平台文件系统能力层：平台无关入口 + Windows 实现；macOS / Linux 实现见 PlatformFs.Posix.zan。
+// 覆盖：FindFirstFileExW 高速目录枚举、NTFS Junction 读写删、
+// 稀疏文件/真实压缩占用、Restart Manager 占用检测、延迟重启删除、回收站与 KnownFolder。
+public partial class PlatformFs {
+    public const int FILE_ATTR_READONLY = 0x1;
+    public const int FILE_ATTR_HIDDEN = 0x2;
+    public const int FILE_ATTR_SYSTEM = 0x4;
+    public const int FILE_ATTR_DIRECTORY = 0x10;
+    public const int FILE_ATTR_ARCHIVE = 0x20;
+    // Windows 上是保留位、目录枚举不会返回；macOS / Linux 上标记套接字 / 管道 / 设备文件，清理器一律跳过
+    public const int FILE_ATTR_DEVICE = 0x40;
+    public const int FILE_ATTR_SPARSE_FILE = 0x200;
+    public const int FILE_ATTR_REPARSE_POINT = 0x400;
+    public const int FILE_ATTR_RECALL_ON_OPEN = 0x40000;
+    public const int FILE_ATTR_RECALL_ON_DATA_ACCESS = 0x400000;
+
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "GetLastError")]
+    private static extern int WinGetLastError();
+
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int WinCloseHandle(nint h);
+
+    [DllImport("kernel32", EntryPoint = "CreateFileW")]
+    private static extern nint WinCreateFileW(
+        nint lpFileName, int dwDesiredAccess, int dwShareMode,
+        nint lpSecurityAttributes, int dwCreationDisposition,
+        int dwFlagsAndAttributes, nint hTemplateFile);
+
+    [DllImport("kernel32", EntryPoint = "DeviceIoControl")]
+    private static extern int WinDeviceIoControl(
+        nint hDevice, int dwIoControlCode,
+        nint lpInBuffer, int nInBufferSize,
+        nint lpOutBuffer, int nOutBufferSize,
+        nint lpBytesReturned, nint lpOverlapped);
+
+    [DllImport("kernel32", EntryPoint = "FindFirstFileExW")]
+    private static extern nint WinFindFirstFileExW(
+        nint lpFileName, int fInfoLevelId, nint lpFindFileData,
+        int fSearchOp, nint lpSearchFilter, int dwAdditionalFlags);
+
+    [DllImport("kernel32", EntryPoint = "FindNextFileW")]
+    private static extern int WinFindNextFileW(nint hFindFile, nint lpFindFileData);
+
+    [DllImport("kernel32", EntryPoint = "FindClose")]
+    private static extern int WinFindClose(nint hFindFile);
+
+    [DllImport("kernel32", EntryPoint = "GetVolumeInformationW")]
+    private static extern int WinGetVolumeInformationW(
+        nint lpRootPathName, nint lpVolumeNameBuffer, int nVolumeNameSize,
+        nint lpVolumeSerialNumber, nint lpMaximumComponentLength,
+        nint lpFileSystemFlags, nint lpFileSystemNameBuffer, int nFileSystemNameSize);
+
+    [DllImport("kernel32", EntryPoint = "GetDriveTypeW")]
+    private static extern int WinGetDriveTypeW(nint lpRootPathName);
+
+    [DllImport("kernel32", EntryPoint = "GetFileAttributesW")]
+    private static extern int WinGetFileAttributesW(nint lpFileName);
+
+    [DllImport("kernel32", EntryPoint = "SetFileAttributesW")]
+    private static extern int WinSetFileAttributesW(nint lpFileName, int dwFileAttributes);
+
+    [DllImport("kernel32", EntryPoint = "SetFileTime")]
+    private static extern int WinSetFileTime(
+        nint hFile, nint lpCreationTime, nint lpLastAccessTime, nint lpLastWriteTime);
+
+    [DllImport("kernel32", EntryPoint = "GetCompressedFileSizeW")]
+    private static extern int WinGetCompressedFileSizeW(nint lpFileName, nint lpFileSizeHigh);
+
+    [DllImport("kernel32", EntryPoint = "CopyFileExW")]
+    private static extern int WinCopyFileExW(
+        nint lpExistingFileName, nint lpNewFileName,
+        nint lpProgressRoutine, nint lpData, nint pbCancel, int dwCopyFlags);
+
+    [DllImport("kernel32", EntryPoint = "MoveFileExW")]
+    private static extern int WinMoveFileExW(
+        nint lpExistingFileName, nint lpNewFileName, int dwFlags);
+
+    [DllImport("shell32", EntryPoint = "SHQueryRecycleBinW")]
+    private static extern int WinSHQueryRecycleBinW(nint pszRootPath, nint pSHQueryRBInfo);
+
+    [DllImport("shell32", EntryPoint = "SHEmptyRecycleBinW")]
+    private static extern int WinSHEmptyRecycleBinW(nint hwnd, nint pszRootPath, int dwFlags);
+
+    [DllImport("shell32", EntryPoint = "SHFileOperationW")]
+    private static extern int WinSHFileOperationW(nint lpFileOp);
+
+    [DllImport("rstrtmgr", EntryPoint = "RmStartSession")]
+    private static extern int WinRmStartSession(nint pSessionHandle, int dwSessionFlags, nint strSessionKey);
+
+    [DllImport("rstrtmgr", EntryPoint = "RmRegisterResources")]
+    private static extern int WinRmRegisterResources(
+        int dwSessionHandle, int nFiles, nint rgsFileNames,
+        int nApplications, nint rgApplications,
+        int nServices, nint rgsServiceNames);
+
+    [DllImport("rstrtmgr", EntryPoint = "RmGetList")]
+    private static extern int WinRmGetList(
+        int dwSessionHandle, nint pnProcInfoNeeded, nint pnProcInfo,
+        nint rgAffectedApps, nint lpdwRebootReasons);
+
+    [DllImport("rstrtmgr", EntryPoint = "RmEndSession")]
+    private static extern int WinRmEndSession(int dwSessionHandle);
+    #endif
+
+    // 判断路径是否为固定磁盘（DRIVE_FIXED = 3）
+    public static bool IsFixedVolume(string root) {
+        #if WINDOWS
+        string r = PlatformFs.NormalizeVolumeRoot(root);
+        if (r == "") { return false; }
+        nint w = Wide.Of(r);
+        try {
+            return PlatformFs.WinGetDriveTypeW(w) == 3;
+        } finally {
+            Wide.Free(w);
+        }
+        #else
+        return PlatformFs.PosixIsFixedVolume(root);
+        #endif
+    }
+
+    // 读取文件系统名称（如 "NTFS"、"FAT32"、"exFAT"）
+    // 把源路径的权限位同步到目标路径（目录用；Windows 没有权限位概念，恒成功）
+    public static bool CopyPermissions(string src, string dst) {
+        #if WINDOWS
+        return true;
+        #else
+        return PlatformFs.PosixCopyPermissions(src, dst);
+        #endif
+    }
+
+    // 按链接文本原样重建一个符号链接（目标可以不存在，也可以是相对路径；仅 macOS / Linux 支持）
+    public static bool CreateRawLink(string linkPath, string targetText) {
+        #if WINDOWS
+        return false;
+        #else
+        return PlatformFs.PosixSymlink(targetText, linkPath) == 0;
+        #endif
+    }
+
+    // path 本身是否一个挂载点（卷根）；Windows 恒为 false
+    public static bool IsMountPoint(string path) {
+        #if WINDOWS
+        return false;
+        #else
+        MountEntry m = PlatformFs.FindMount(path);
+        return m != null && m.mountPoint == path;
+        #endif
+    }
+
+    // 某个路径所在的卷根：Windows 取盘符；macOS / Linux 取包含它的最长挂载点
+    public static string VolumeRootOf(string path) {
+        #if WINDOWS
+        return PlatformFs.NormalizeVolumeRoot(path);
+        #else
+        string abs = PlatformPaths.ToAbsolute(path);
+        if (abs == "") { return ""; }
+        MountEntry m = PlatformFs.FindMount(abs);
+        return m == null ? "/" : m.mountPoint;
+        #endif
+    }
+
+    // 某路径是否系统卷上的路径（卷根或卷内任意子路径）
+    public static bool IsOnSystemVolume(string path) {
+        return PlatformPaths.IsSystemVolume(PlatformFs.VolumeRootOf(path));
+    }
+
+    public static string GetFileSystemName(string root) {
+        #if WINDOWS
+        string r = PlatformFs.NormalizeVolumeRoot(root);
+        if (r == "") { return ""; }
+        nint wRoot = Wide.Of(r);
+        nint fsBuf = NativeMemory.Alloc(64);
+        string fs = "";
+        try {
+            NativeMemory.Fill(fsBuf, 0, 64);
+            if (PlatformFs.WinGetVolumeInformationW(wRoot, 0, 0, 0, 0, 0, fsBuf, 32) != 0) {
+                fs = Wide.Read(fsBuf);
+            }
+        } finally {
+            Wide.Free(wRoot);
+            NativeMemory.Free(fsBuf);
+        }
+        return fs;
+        #else
+        return PlatformFs.PosixGetFileSystemName(root);
+        #endif
+    }
+
+    // 目标卷能否承载“搬家链接”：Windows 需 NTFS（目录联接点），macOS / Linux 需支持符号链接的文件系统
+    public static bool VolumeSupportsLinks(string root) {
+        #if WINDOWS
+        return PlatformFs.GetFileSystemName(root).ToUpper() == "NTFS";
+        #else
+        return PlatformFs.PosixVolumeSupportsLinks(root);
+        #endif
+    }
+
+    public static string NormalizeVolumeRoot(string root) {
+        #if WINDOWS
+        if (root == null) { return ""; }
+        string s = root.Trim().Replace("/", "\\");
+        if (s.Length >= 2 && s[1] == ':') {
+            return s.Substring(0, 2).ToUpper() + "\\";
+        }
+        return "";
+        #else
+        return PlatformFs.PosixNormalizeVolumeRoot(root);
+        #endif
+    }
+
+    // 读取文件属性（失败返回 -1）
+    public static int GetFileAttrs(string path) {
+        #if WINDOWS
+        if (path == null || path.Length == 0) { return -1; }
+        nint w = Wide.Of(path);
+        try {
+            return PlatformFs.WinGetFileAttributesW(w);
+        } finally {
+            Wide.Free(w);
+        }
+        #else
+        return PlatformFs.PosixGetFileAttrs(path);
+        #endif
+    }
+
+    // 清除只读属性（用于清理临时或受保护残留文件）
+    public static bool ClearReadOnly(string path) {
+        #if WINDOWS
+        int attrs = PlatformFs.GetFileAttrs(path);
+        if (attrs == -1) { return false; }
+        if ((attrs & PlatformFs.FILE_ATTR_READONLY) == 0) { return true; }
+        nint w = Wide.Of(path);
+        try {
+            return PlatformFs.WinSetFileAttributesW(w, attrs & (~PlatformFs.FILE_ATTR_READONLY)) != 0;
+        } finally {
+            Wide.Free(w);
+        }
+        #else
+        return PlatformFs.PosixClearReadOnly(path);
+        #endif
+    }
+
+    public static bool IsSparseOrPlaceholder(int attrs) {
+        if (attrs == -1) { return false; }
+        return (attrs & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0
+            || (attrs & PlatformFs.FILE_ATTR_RECALL_ON_OPEN) != 0
+            || (attrs & PlatformFs.FILE_ATTR_RECALL_ON_DATA_ACCESS) != 0;
+    }
+
+    // 读取文件在磁盘上的实际压缩/稀疏分配大小
+    public static long GetAllocatedFileSize(string path, long logicalSize) {
+        #if WINDOWS
+        if (path == null || path.Length == 0) { return logicalSize; }
+        nint w = Wide.Of(path);
+        nint hi = NativeMemory.Alloc(4);
+        try {
+            new Span<int>(hi, 1)[0] = 0;
+            int lo = PlatformFs.WinGetCompressedFileSizeW(w, hi);
+            int err = PlatformFs.WinGetLastError();
+            if (lo == -1 && err != 0) { return logicalSize; }
+            long hiVal = (long)(new Span<int>(hi, 1)[0]) & 0xFFFFFFFFL;
+            long loVal = (long)lo & 0xFFFFFFFFL;
+            return (hiVal << 32) | loVal;
+        } finally {
+            Wide.Free(w);
+            NativeMemory.Free(hi);
+        }
+        #else
+        return PlatformFs.PosixGetAllocatedFileSize(path, logicalSize);
+        #endif
+    }
+
+    // 使用 FindFirstFileExW (FindExInfoBasic + LARGE_FETCH) 单次系统调用批量读取目录下的
+    // 名称、大小、属性和最后写入时间戳，避免逐文件 stat。
+    // 输出格式：每项追加到各并行输出列表（避免额外对象分配）。
+    public static bool FastListDir(
+        string dirPath,
+        List<string> names,
+        List<long> sizes,
+        List<int> attrsList,
+        List<long> writeTicksList) {
+        #if WINDOWS
+        if (dirPath == null || dirPath.Length == 0) { return false; }
+        string norm = dirPath.Replace("/", "\\");
+        if (norm.EndsWith("\\")) { norm = norm.Substring(0, norm.Length - 1); }
+        string pattern = norm + "\\*";
+        if (pattern.Length >= 240 && !pattern.StartsWith("\\\\?\\")) {
+            pattern = "\\\\?\\" + pattern;
+        }
+        nint wPat = Wide.Of(pattern);
+        // WIN32_FIND_DATAW 大小为 592 字节
+        nint findData = NativeMemory.Alloc(592);
+        nint hFind = -1;
+        try {
+            NativeMemory.Fill(findData, 0, 592);
+            // FindExInfoBasic = 1, FindExSearchNameMatch = 0, FIND_FIRST_EX_LARGE_FETCH = 2
+            hFind = PlatformFs.WinFindFirstFileExW(wPat, 1, findData, 0, 0, 2);
+            if (hFind == -1 || hFind == 0) { return false; }
+            while (true) {
+                int attrs = new Span<int>(findData, 1)[0];
+                string name = Wide.Read(findData + 44);
+                if (name != "." && name != "..") {
+                    long loWrite = (long)(new Span<int>(findData + 20, 1)[0]) & 0xFFFFFFFFL;
+                    long hiWrite = (long)(new Span<int>(findData + 24, 1)[0]) & 0xFFFFFFFFL;
+                    long writeTicks = (hiWrite << 32) | loWrite;
+                    long hiSize = (long)(new Span<int>(findData + 28, 1)[0]) & 0xFFFFFFFFL;
+                    long loSize = (long)(new Span<int>(findData + 32, 1)[0]) & 0xFFFFFFFFL;
+                    long fsize = (hiSize << 32) | loSize;
+                    names.Add(name);
+                    sizes.Add(fsize);
+                    attrsList.Add(attrs);
+                    writeTicksList.Add(writeTicks);
+                }
+                if (PlatformFs.WinFindNextFileW(hFind, findData) == 0) { return PlatformFs.WinGetLastError() == 18; }
+            }
+            return false;
+        } finally {
+            if (hFind != -1 && hFind != 0) { PlatformFs.WinFindClose(hFind); }
+            Wide.Free(wPat);
+            NativeMemory.Free(findData);
+        }
+        #else
+        return PlatformFs.PosixListDir(dirPath, names, sizes, attrsList, writeTicksList);
+        #endif
+    }
+
+    // 计算当前 Windows FILETIME（100ns ticks since 1601-01-01），用于文件年龄过滤
+    public static long CurrentFileTimeTicks() {
+        // Unix epoch 1970-01-01 对应 FILETIME 116444736000000000
+        long unixMs = DateTime.GetCurrentUnixMilliseconds();
+        return unixMs * 10000L + 116444736000000000L;
+    }
+
+    // 枚举本机所有固定硬盘盘符（如 "C:\\", "D:\\"）
+    public static List<string> ListVolumes() {
+        List<string> result = new List<string>();
+        #if WINDOWS
+        List<DiskUsage> drives = Storage.Drives();
+        for (int i = 0; i < drives.Count; i = i + 1) {
+            string norm = PlatformFs.NormalizeVolumeRoot(drives[i].name);
+            if (norm != "" && PlatformFs.IsFixedVolume(norm) && !result.Contains(norm)) {
+                result.Add(norm);
+            }
+        }
+        #else
+        result = PlatformFs.PosixListVolumes();
+        #endif
+        return result;
+    }
+
+    // 零对象分配极速子树累加器：
+    // - 单线程复用一块 592 字节 WIN32_FIND_DATAW 缓冲 + 显式目录栈（无递归溢出）；
+    // - 普通文件完全跳过 Wide.Read 字符串解码与路径拼接，直接从原生缓冲累加字节与文件数；
+    // - 自动跳过 Junction/Symlink 防止循环，支持 minAgeCutoffTicks（0=不限）与 CancellationToken 即时取消；
+    // - 结果写入 outBytesFiles[0] = totalBytes, outBytesFiles[1] = totalFiles。
+    public static void FastMeasureSubtree(
+        string rootDir,
+        long cutoffTicks,
+        CancellationToken token,
+        long[] outBytesFiles) {
+        outBytesFiles[0] = 0L;
+        outBytesFiles[1] = 0L;
+        #if WINDOWS
+        if (rootDir == null || rootDir.Length == 0) { return; }
+        string startDir = rootDir.Replace("/", "\\");
+        if (startDir.EndsWith("\\") && startDir.Length > 3) {
+            startDir = startDir.Substring(0, startDir.Length - 1);
+        }
+        List<string> stack = new List<string>();
+        stack.Add(startDir);
+        nint findData = NativeMemory.Alloc(592);
+        long totalBytes = 0L;
+        long totalFiles = 0L;
+        try {
+            Span<int> i32 = new Span<int>(findData, 10);
+            Span<byte> bName = new Span<byte>(findData + 44, 8);
+            while (stack.Count > 0) {
+                if (token != null && token.IsCancellationRequested) { break; }
+                int last = stack.Count - 1;
+                string cur = stack[last];
+                stack.RemoveAt(last);
+
+                string prefix = cur.EndsWith("\\") ? cur : cur + "\\";
+                string pattern = prefix + "*";
+                if (pattern.Length >= 240 && !pattern.StartsWith("\\\\?\\")) {
+                    pattern = "\\\\?\\" + pattern;
+                }
+                nint wPat = Wide.Of(pattern);
+                nint hFind = PlatformFs.WinFindFirstFileExW(wPat, 1, findData, 0, 0, 2);
+                Wide.Free(wPat);
+                if (hFind == -1 || hFind == 0) { continue; }
+                try {
+                    while (true) {
+                        int attrs = i32[0];
+                        if ((attrs & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                            if ((attrs & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                                // 直接在原生内存检查是否为 "." 或 ".."，跳过无意义的 Wide.Read
+                                int c0 = (bName[0] & 255) | ((bName[1] & 255) << 8);
+                                int c1 = (bName[2] & 255) | ((bName[3] & 255) << 8);
+                                int c2 = (bName[4] & 255) | ((bName[5] & 255) << 8);
+                                bool isDot = (c0 == 46 && (c1 == 0 || (c1 == 46 && c2 == 0)));
+                                if (!isDot) {
+                                    stack.Add(prefix + Wide.Read(findData + 44));
+                                }
+                            }
+                        } else {
+                            bool include = true;
+                            if (cutoffTicks > 0L) {
+                                long loWrite = (long)i32[5] & 0xFFFFFFFFL;
+                                long hiWrite = (long)i32[6] & 0xFFFFFFFFL;
+                                long wTicks = (hiWrite << 32) | loWrite;
+                                if (wTicks > cutoffTicks) { include = false; }
+                            }
+                            if (include) {
+                                long hiSize = (long)i32[7] & 0xFFFFFFFFL;
+                                long loSize = (long)i32[8] & 0xFFFFFFFFL;
+                                long fsize = (hiSize << 32) | loSize;
+                                if ((attrs & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0 && fsize > 0L) {
+                                    fsize = PlatformFs.GetAllocatedFileSize(prefix + Wide.Read(findData + 44), fsize);
+                                }
+                                totalBytes = totalBytes + fsize;
+                                totalFiles = totalFiles + 1L;
+                            }
+                        }
+                        if (PlatformFs.WinFindNextFileW(hFind, findData) == 0) { break; }
+                    }
+                } finally {
+                    PlatformFs.WinFindClose(hFind);
+                }
+            }
+        } finally {
+            NativeMemory.Free(findData);
+        }
+        outBytesFiles[0] = totalBytes;
+        outBytesFiles[1] = totalFiles;
+        #else
+        PlatformFs.PosixMeasureSubtree(rootDir, cutoffTicks, token, outBytesFiles);
+        #endif
+    }
+
+    // 目录内多线程并行统计（对 Temp / npm-cache / Downloads 等含数百子目录的大户拆成多核并发）。
+    // 算法与平台无关，仅路径分隔符不同。
+    public static void FastMeasureSubtreeParallel(
+        string rootDir,
+        long cutoffTicks,
+        int maxWorkers,
+        CancellationToken token,
+        long[] outBytesFiles) {
+        outBytesFiles[0] = 0L;
+        outBytesFiles[1] = 0L;
+        if (rootDir == null || rootDir.Length == 0) { return; }
+        string sep = PlatformPaths.Separator();
+        string clean = PlatformPaths.Native(rootDir);
+        if (clean.EndsWith(sep) && !PlatformPaths.IsRoot(clean)) {
+            clean = clean.Substring(0, clean.Length - sep.Length);
+        }
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        PlatformFs.FastListDir(clean, names, sizes, attrs, ticks);
+
+        long directBytes = 0L;
+        long directFiles = 0L;
+        List<string> subDirs = new List<string>();
+        string prefix = clean.EndsWith(sep) ? clean : clean + sep;
+        for (int i = 0; i < names.Count; i = i + 1) {
+            int a = attrs[i];
+            if ((a & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                if ((a & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                    subDirs.Add(prefix + names[i]);
+                }
+            } else {
+                if (cutoffTicks == 0L || ticks[i] <= cutoffTicks) {
+                    long sz = sizes[i];
+                    if ((a & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0 && sz > 0L) {
+                        sz = PlatformFs.GetAllocatedFileSize(prefix + names[i], sz);
+                    }
+                    directBytes = directBytes + sz;
+                    directFiles = directFiles + 1L;
+                }
+            }
+        }
+
+        // 若前几层呈“单链壳目录”（如 npm-cache/_cacache/content-v2/sha512），向下展开最多 3 层再多核并行
+        for (int expand = 0; expand < 3 && subDirs.Count > 0 && subDirs.Count <= 3; expand = expand + 1) {
+            List<string> nextDirs = new List<string>();
+            for (int d = 0; d < subDirs.Count; d = d + 1) {
+                List<string> n2 = new List<string>();
+                List<long> s2 = new List<long>();
+                List<int> a2 = new List<int>();
+                List<long> t2 = new List<long>();
+                PlatformFs.FastListDir(subDirs[d], n2, s2, a2, t2);
+                string p2 = subDirs[d].EndsWith(sep) ? subDirs[d] : subDirs[d] + sep;
+                for (int j = 0; j < n2.Count; j = j + 1) {
+                    int aj = a2[j];
+                    if ((aj & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                        if ((aj & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                            nextDirs.Add(p2 + n2[j]);
+                        }
+                    } else if (cutoffTicks == 0L || t2[j] <= cutoffTicks) {
+                        long sz = s2[j];
+                        if ((aj & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0 && sz > 0L) {
+                            sz = PlatformFs.GetAllocatedFileSize(p2 + n2[j], sz);
+                        }
+                        directBytes = directBytes + sz;
+                        directFiles = directFiles + 1L;
+                    }
+                }
+            }
+            subDirs = nextDirs;
+        }
+
+        if (subDirs.Count == 0) {
+            outBytesFiles[0] = directBytes;
+            outBytesFiles[1] = directFiles;
+            return;
+        }
+        if (subDirs.Count == 1 || maxWorkers <= 1) {
+            long[] sub = new long[2];
+            PlatformFs.FastMeasureSubtree(subDirs[0], cutoffTicks, token, sub);
+            outBytesFiles[0] = directBytes + sub[0];
+            outBytesFiles[1] = directFiles + sub[1];
+            return;
+        }
+
+        int total = subDirs.Count;
+        int workers = total < maxWorkers ? total : maxWorkers;
+        object sync = new object();
+        int[] q = new int[2];
+        q[0] = 0;
+        q[1] = workers;
+        long[] acc = new long[2];
+        acc[0] = directBytes;
+        acc[1] = directFiles;
+
+        for (int w = 0; w < workers; w = w + 1) {
+            Thread.Start(() => {
+                long[] bf = new long[2];
+                long localB = 0L;
+                long localF = 0L;
+                while (true) {
+                    int idx = -1;
+                    lock (sync) {
+                        if (q[0] < total) {
+                            idx = q[0];
+                            q[0] = q[0] + 1;
+                        }
+                    }
+                    if (idx < 0) { break; }
+                    if (token != null && token.IsCancellationRequested) { break; }
+                    PlatformFs.FastMeasureSubtree(subDirs[idx], cutoffTicks, token, bf);
+                    localB = localB + bf[0];
+                    localF = localF + bf[1];
+                }
+                lock (sync) {
+                    acc[0] = acc[0] + localB;
+                    acc[1] = acc[1] + localF;
+                    q[1] = q[1] - 1;
+                }
+            });
+        }
+        while (true) {
+            int rem = 0;
+            lock (sync) { rem = q[1]; }
+            if (rem <= 0) { break; }
+            Thread.Sleep(8);
+        }
+        outBytesFiles[0] = acc[0];
+        outBytesFiles[1] = acc[1];
+    }
+
+    // 复制文件并保留元数据（通过 CopyFileExW）
+    public static bool CopyFilePreserve(string src, string dst) {
+        if (!PlatformFs.IsPlainFile(src) || !PlatformFs.PlainPath(dst) || PlatformFs.GetFileAttrs(dst) != -1) { return false; }
+        #if WINDOWS
+        nint wSrc = Wide.Of(src);
+        nint wDst = Wide.Of(dst);
+        try {
+            return PlatformFs.WinCopyFileExW(wSrc, wDst, 0, 0, 0, 1) != 0;
+        } finally {
+            Wide.Free(wSrc);
+            Wide.Free(wDst);
+        }
+        #else
+        return PlatformFs.PosixCopyFilePreserve(src, dst);
+        #endif
+    }
+
+    // 同卷原子重命名文件或目录
+    public static bool MovePath(string src, string dst) {
+        #if WINDOWS
+        nint wSrc = Wide.Of(src.Replace("/", "\\"));
+        nint wDst = Wide.Of(dst.Replace("/", "\\"));
+        try {
+            return PlatformFs.WinMoveFileExW(wSrc, wDst, 0) != 0;
+        } finally {
+            Wide.Free(wSrc);
+            Wide.Free(wDst);
+        }
+        #else
+        return PlatformFs.PosixMovePath(src, dst);
+        #endif
+    }
+
+    // 登记在下次系统重启时删除文件（适用于被系统或杀软锁定无法立即删除的文件）
+    public static bool ScheduleDeleteOnReboot(string path) {
+        #if WINDOWS
+        nint wPath = Wide.Of(path);
+        try {
+            // MOVEFILE_DELAY_UNTIL_REBOOT = 4
+            return PlatformFs.WinMoveFileExW(wPath, 0, 4) != 0;
+        } finally {
+            Wide.Free(wPath);
+        }
+        #else
+        return false;
+        #endif
+    }
+
+    // 创建 NTFS 目录联接点（Junction）
+    // junctionPath: 原路径（必须不存在或先创建为空目录），targetPath: 目标真实目录
+    public static bool CreateLink(string junctionPath, string targetPath, ref string errOut) {
+        #if WINDOWS
+        string jPath = junctionPath.Replace("/", "\\");
+        string tPath = targetPath.Replace("/", "\\");
+        if (tPath.EndsWith("\\") && tPath.Length > 3) {
+            tPath = tPath.Substring(0, tPath.Length - 1);
+        }
+        if (!Directory.Exists(jPath)) {
+            Directory.CreateDirectory(jPath);
+        }
+        string subName = "\\??\\" + tPath;
+        nint wSub = Wide.Of(subName);
+        nint wPrint = Wide.Of(tPath);
+        nint wJunc = Wide.Of(jPath);
+        int subChars = Wide.Length(wSub);
+        int printChars = Wide.Length(wPrint);
+        int subBytes = subChars * 2;
+        int printBytes = printChars * 2;
+        int reparseDataLen = 8 + subBytes + 2 + printBytes + 2;
+        int totalBytes = 8 + reparseDataLen;
+        nint buf = NativeMemory.Alloc(totalBytes);
+        nint bytesRet = NativeMemory.Alloc(4);
+        nint hDir = -1;
+        try {
+            NativeMemory.Fill(buf, 0, totalBytes);
+            // ReparseTag = IO_REPARSE_TAG_MOUNT_POINT (0xA0000003)
+            new Span<int>(buf, 1)[0] = -1610612733; // (int)0xA0000003
+            // ReparseDataLength (WORD at +4), Reserved = 0 (+6)
+            Span<byte> b = new Span<byte>(buf, totalBytes);
+            b[4] = (byte)(reparseDataLen & 0xFF);
+            b[5] = (byte)((reparseDataLen >> 8) & 0xFF);
+            // SubstituteNameOffset = 0 (+8..+9)
+            // SubstituteNameLength (+10..+11)
+            b[10] = (byte)(subBytes & 0xFF);
+            b[11] = (byte)((subBytes >> 8) & 0xFF);
+            // PrintNameOffset = subBytes + 2 (+12..+13)
+            int printOff = subBytes + 2;
+            b[12] = (byte)(printOff & 0xFF);
+            b[13] = (byte)((printOff >> 8) & 0xFF);
+            // PrintNameLength (+14..+15)
+            b[14] = (byte)(printBytes & 0xFF);
+            b[15] = (byte)((printBytes >> 8) & 0xFF);
+            // PathBuffer at +16
+            NativeMemory.Copy(buf + 16, wSub, subBytes + 2);
+            NativeMemory.Copy(buf + 16 + subBytes + 2, wPrint, printBytes + 2);
+
+            // GENERIC_WRITE (0x40000000), OPEN_EXISTING (3), FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS (0x02200000)
+            hDir = PlatformFs.WinCreateFileW(wJunc, 0x40000000, 7, 0, 3, 0x02200000, 0);
+            if (hDir == -1 || hDir == 0) {
+                errOut = "打开目录句柄失败，Win32 错误码：" + Convert.ToString(PlatformFs.WinGetLastError());
+                return false;
+            }
+            // FSCTL_SET_REPARSE_POINT = 0x000900A4
+            int ok = PlatformFs.WinDeviceIoControl(hDir, 0x000900A4, buf, totalBytes, 0, 0, bytesRet, 0);
+            if (ok == 0) {
+                errOut = "写入 Junction 重解析点失败，Win32 错误码：" + Convert.ToString(PlatformFs.WinGetLastError());
+                return false;
+            }
+            return true;
+        } finally {
+            if (hDir != -1 && hDir != 0) { PlatformFs.WinCloseHandle(hDir); }
+            NativeMemory.Free(bytesRet);
+            NativeMemory.Free(buf);
+            Wide.Free(wJunc);
+            Wide.Free(wPrint);
+            Wide.Free(wSub);
+        }
+        #else
+        return PlatformFs.PosixCreateLink(junctionPath, targetPath, ref errOut);
+        #endif
+    }
+
+    // 读取 Junction 指向的目标路径；若不是 Junction 返回 ""
+    public static string GetLinkTarget(string junctionPath) {
+        #if WINDOWS
+        string jPath = junctionPath.Replace("/", "\\");
+        int attrs = PlatformFs.GetFileAttrs(jPath);
+        if (attrs == -1 || (attrs & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) { return ""; }
+        nint wJunc = Wide.Of(jPath);
+        int outCap = 16384;
+        nint outBuf = NativeMemory.Alloc(outCap);
+        nint bytesRet = NativeMemory.Alloc(4);
+        nint hDir = -1;
+        try {
+            NativeMemory.Fill(outBuf, 0, outCap);
+            hDir = PlatformFs.WinCreateFileW(wJunc, 0, 7, 0, 3, 0x02200000, 0);
+            if (hDir == -1 || hDir == 0) { return ""; }
+            // FSCTL_GET_REPARSE_POINT = 0x000900A8
+            if (PlatformFs.WinDeviceIoControl(hDir, 0x000900A8, 0, 0, outBuf, outCap, bytesRet, 0) == 0) {
+                return "";
+            }
+            int tag = new Span<int>(outBuf, 1)[0];
+            if (tag != -1610612733) { return ""; } // not IO_REPARSE_TAG_MOUNT_POINT
+            Span<byte> b = new Span<byte>(outBuf, outCap);
+            int subOff = (int)b[8] | ((int)b[9] << 8);
+            int subLen = (int)b[10] | ((int)b[11] << 8);
+            int printOff = (int)b[12] | ((int)b[13] << 8);
+            int printLen = (int)b[14] | ((int)b[15] << 8);
+            int useOff = printLen > 0 ? printOff : subOff;
+            int useLen = printLen > 0 ? printLen : subLen;
+            if (useLen <= 0 || 16 + useOff + useLen + 2 > outCap) { return ""; }
+            nint tmp = NativeMemory.Alloc(useLen + 2);
+            try {
+                NativeMemory.Copy(tmp, outBuf + 16 + useOff, useLen);
+                Span<byte> tb = new Span<byte>(tmp, useLen + 2);
+                tb[useLen] = 0;
+                tb[useLen + 1] = 0;
+                string res = Wide.Read(tmp);
+                if (res.StartsWith("\\??\\")) { res = res.Substring(4); }
+                return res;
+            } finally {
+                NativeMemory.Free(tmp);
+            }
+        } finally {
+            if (hDir != -1 && hDir != 0) { PlatformFs.WinCloseHandle(hDir); }
+            NativeMemory.Free(bytesRet);
+            NativeMemory.Free(outBuf);
+            Wide.Free(wJunc);
+        }
+        #else
+        return PlatformFs.PosixGetLinkTarget(junctionPath);
+        #endif
+    }
+
+    // 删除 NTFS Junction 重解析点标签并移除空壳目录
+    public static bool RemoveLink(string junctionPath, ref string errOut) {
+        #if WINDOWS
+        string jPath = junctionPath.Replace("/", "\\");
+        nint wJunc = Wide.Of(jPath);
+        nint inBuf = NativeMemory.Alloc(8);
+        nint bytesRet = NativeMemory.Alloc(4);
+        nint hDir = -1;
+        try {
+            NativeMemory.Fill(inBuf, 0, 8);
+            new Span<int>(inBuf, 1)[0] = -1610612733; // IO_REPARSE_TAG_MOUNT_POINT
+            hDir = PlatformFs.WinCreateFileW(wJunc, 0x40000000, 7, 0, 3, 0x02200000, 0);
+            if (hDir == -1 || hDir == 0) {
+                errOut = "打开 Junction 失败，错误码：" + Convert.ToString(PlatformFs.WinGetLastError());
+                return false;
+            }
+            // FSCTL_DELETE_REPARSE_POINT = 0x000900AC
+            if (PlatformFs.WinDeviceIoControl(hDir, 0x000900AC, inBuf, 8, 0, 0, bytesRet, 0) == 0) {
+                errOut = "删除重解析点失败，错误码：" + Convert.ToString(PlatformFs.WinGetLastError());
+                return false;
+            }
+        } finally {
+            if (hDir != -1 && hDir != 0) { PlatformFs.WinCloseHandle(hDir); }
+            NativeMemory.Free(bytesRet);
+            NativeMemory.Free(inBuf);
+            Wide.Free(wJunc);
+        }
+        try {
+            Directory.Delete(jPath);
+            return true;
+        } catch (Exception ex) {
+            errOut = "已解除 Junction 但删除空目录失败：" + ex.Message;
+            return false;
+        }
+        #else
+        return PlatformFs.PosixRemoveLink(junctionPath, ref errOut);
+        #endif
+    }
+
+    // 卷容量。界面与引擎统一从这里取，不直接调 Storage.Usage。
+    public static DiskUsage VolumeUsage(string root) {
+        #if WINDOWS
+        return Storage.Usage(root);
+        #else
+        return PlatformFs.PosixVolumeUsage(root);
+        #endif
+    }
+
+    // 查询回收站总字节数（rootPath 可传 "" 表示所有磁盘）
+    public static long QueryRecycleBinBytes(string rootPath) {
+        #if WINDOWS
+        nint wRoot = rootPath == null || rootPath.Length == 0 ? 0 : Wide.Of(rootPath);
+        nint info = NativeMemory.Alloc(24);
+        try {
+            NativeMemory.Fill(info, 0, 24);
+            new Span<int>(info, 1)[0] = 24; // cbSize = 24 on x64
+            int hr = PlatformFs.WinSHQueryRecycleBinW(wRoot, info);
+            if (hr != 0) { return 0; }
+            return new Span<long>(info + 8, 1)[0];
+        } finally {
+            if (wRoot != 0) { Wide.Free(wRoot); }
+            NativeMemory.Free(info);
+        }
+        #else
+        return PlatformFs.PosixQueryRecycleBinBytes(rootPath);
+        #endif
+    }
+
+    // 清空回收站（静默无弹窗）
+    public static bool EmptyRecycleBin(string rootPath) {
+        #if WINDOWS
+        nint wRoot = rootPath == null || rootPath.Length == 0 ? 0 : Wide.Of(rootPath);
+        try {
+            // SHERB_NOCONFIRMATION (1) | SHERB_NOPROGRESSUI (2) | SHERB_NOSOUND (4) = 7
+            int hr = PlatformFs.WinSHEmptyRecycleBinW(0, wRoot, 7);
+            return hr == 0;
+        } finally {
+            if (wRoot != 0) { Wide.Free(wRoot); }
+        }
+        #else
+        return PlatformFs.PosixEmptyRecycleBin(rootPath);
+        #endif
+    }
+
+    // 回收站位置，仅用于界面展示
+    public static string RecycleBinDisplayPath() {
+        #if WINDOWS
+        return "C:\\$Recycle.Bin";
+        #else
+        return PlatformFs.HomeTrashDir();
+        #endif
+    }
+
+    // 将文件/目录安全移入回收站（比直接物理删除更安全）
+    public static bool MoveToRecycleBin(string path) {
+        if (!PlatformFs.IsPlainFile(path)) { return false; }
+        #if WINDOWS
+        if (path == null || path.Length == 0) { return false; }
+        string p = path.Replace("/", "\\");
+        nint wFrom = Wide.Of(p);
+        int wChars = Wide.Length(wFrom);
+        // SHFileOperationW 需要双 NUL 结尾
+        int bufBytes = (wChars + 2) * 2;
+        nint zzFrom = NativeMemory.Alloc(bufBytes);
+        // SHFILEOPSTRUCTW on x64 = 56 bytes
+        nint op = NativeMemory.Alloc(56);
+        try {
+            NativeMemory.Fill(zzFrom, 0, bufBytes);
+            NativeMemory.Copy(zzFrom, wFrom, wChars * 2);
+            NativeMemory.Fill(op, 0, 56);
+            // wFunc = FO_DELETE (3) at offset 8
+            new Span<int>(op + 8, 1)[0] = 3;
+            // pFrom at offset 16
+            new Span<nint>(op + 16, 1)[0] = zzFrom;
+            // ALLOWUNDO + WANTNUKEWARNING。系统不能回收时必须让用户看到永久删除警告。
+            Span<byte> opb = new Span<byte>(op, 56);
+            opb[32] = (byte)68;
+            opb[33] = (byte)64;
+            int res = PlatformFs.WinSHFileOperationW(op);
+            return res == 0 && new Span<int>(op + 36, 1)[0] == 0 && PlatformFs.GetFileAttrs(p) == -1;
+        } finally {
+            Wide.Free(wFrom);
+            NativeMemory.Free(zzFrom);
+            NativeMemory.Free(op);
+        }
+        #else
+        return PlatformFs.PosixMoveToRecycleBin(path);
+        #endif
+    }
+
+    // 使用 Windows Restart Manager 查询锁定指定文件的进程列表
+    public static List<LockHolder> FindLockingProcesses(List<string> filePaths) {
+        List<LockHolder> result = new List<LockHolder>();
+        #if WINDOWS
+        if (filePaths == null || filePaths.Count == 0) { return result; }
+        int cap = filePaths.Count > 32 ? 32 : filePaths.Count;
+        nint sessHandleBuf = NativeMemory.Alloc(4);
+        nint sessKeyBuf = NativeMemory.Alloc(128);
+        nint ptrArr = NativeMemory.Alloc(cap * 8);
+        List<nint> wideStrs = new List<nint>();
+        nint neededBuf = NativeMemory.Alloc(4);
+        nint countBuf = NativeMemory.Alloc(4);
+        nint reasonsBuf = NativeMemory.Alloc(4);
+        int sess = 0;
+        bool started = false;
+        try {
+            NativeMemory.Fill(sessHandleBuf, 0, 4);
+            NativeMemory.Fill(sessKeyBuf, 0, 128);
+            if (PlatformFs.WinRmStartSession(sessHandleBuf, 0, sessKeyBuf) != 0) {
+                return result;
+            }
+            started = true;
+            sess = new Span<int>(sessHandleBuf, 1)[0];
+            Span<nint> arrSpan = new Span<nint>(ptrArr, cap);
+            for (int i = 0; i < cap; i = i + 1) {
+                nint w = Wide.Of(filePaths[i].Replace("/", "\\"));
+                wideStrs.Add(w);
+                arrSpan[i] = w;
+            }
+            if (PlatformFs.WinRmRegisterResources(sess, cap, ptrArr, 0, 0, 0, 0) != 0) {
+                return result;
+            }
+            new Span<int>(neededBuf, 1)[0] = 0;
+            new Span<int>(countBuf, 1)[0] = 0;
+            int r1 = PlatformFs.WinRmGetList(sess, neededBuf, countBuf, 0, reasonsBuf);
+            int needed = new Span<int>(neededBuf, 1)[0];
+            if (needed <= 0 || (r1 != 234 /*ERROR_MORE_DATA*/ && r1 != 0)) {
+                return result;
+            }
+            int structSize = 668;
+            nint infoBuf = NativeMemory.Alloc(needed * structSize);
+            try {
+                NativeMemory.Fill(infoBuf, 0, needed * structSize);
+                new Span<int>(countBuf, 1)[0] = needed;
+                int r2 = PlatformFs.WinRmGetList(sess, neededBuf, countBuf, infoBuf, reasonsBuf);
+                if (r2 == 0) {
+                    int got = new Span<int>(countBuf, 1)[0];
+                    for (int i = 0; i < got; i = i + 1) {
+                        nint itemPtr = infoBuf + (i * structSize);
+                        LockHolder lh = new LockHolder();
+                        lh.pid = new Span<int>(itemPtr, 1)[0];
+                        lh.appName = Wide.Read(itemPtr + 12);
+                        lh.serviceName = Wide.Read(itemPtr + 524);
+                        result.Add(lh);
+                    }
+                }
+            } finally {
+                NativeMemory.Free(infoBuf);
+            }
+        } finally {
+            for (int i = 0; i < wideStrs.Count; i = i + 1) {
+                Wide.Free(wideStrs[i]);
+            }
+            if (started) { PlatformFs.WinRmEndSession(sess); }
+            NativeMemory.Free(reasonsBuf);
+            NativeMemory.Free(countBuf);
+            NativeMemory.Free(neededBuf);
+            NativeMemory.Free(ptrArr);
+            NativeMemory.Free(sessKeyBuf);
+            NativeMemory.Free(sessHandleBuf);
+        }
+        #else
+        result = PlatformFs.PosixFindLockingProcesses(filePaths);
+        #endif
+        return result;
+    }
+
+    // 修改文件最后写入时间（FILETIME 100ns ticks，主要用于测试与老化边界校验）
+    public static bool SetFileLastWriteTicks(string path, long fileTimeTicks) {
+        #if WINDOWS
+        if (path == null || path == "") { return false; }
+        nint w = Wide.Of(path.Replace("/", "\\"));
+        nint ft = NativeMemory.Alloc(8);
+        nint h = -1;
+        try {
+            new Span<long>(ft, 1)[0] = fileTimeTicks;
+            // FILE_WRITE_ATTRIBUTES = 0x100, OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+            h = PlatformFs.WinCreateFileW(w, 0x100, 7, 0, 3, 0x02000000, 0);
+            if (h == -1 || h == 0) { return false; }
+            return PlatformFs.WinSetFileTime(h, 0, 0, ft) != 0;
+        } finally {
+            if (h != -1 && h != 0) { PlatformFs.WinCloseHandle(h); }
+            NativeMemory.Free(ft);
+            Wide.Free(w);
+        }
+        #else
+        return PlatformFs.PosixSetFileLastWriteTicks(path, fileTimeTicks);
+        #endif
+    }
+}

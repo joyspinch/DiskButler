@@ -1,0 +1,313 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+public class KnowledgeRule {
+    public string needle;
+    public NodeCategory category;
+    public SafetyLevel safety;
+    public string friendlyName;
+    public string description;
+
+    public KnowledgeRule() {
+        this.needle = "";
+        this.category = NodeCategory.Other;
+        this.safety = SafetyLevel.Keep;
+        this.friendlyName = "";
+        this.description = "";
+    }
+}
+
+// 磁盘知识库：优先读取 exe 同级外部 rules/knowledge.json（支持热更新与用户自定义），
+// 缺失时回退至编译内嵌资源；对未命中的 >=50MB 目录提供扩展名特征兜底识别。
+public class KnowledgeBase {
+    private static List<KnowledgeRule> s_rules;
+
+    public static string CustomRulesPath() {
+        return PlatformPaths.Combine(PlatformPaths.AppDataDir(), "custom_rules.json");
+    }
+
+    public static void EnsureLoaded() {
+        if (KnowledgeBase.s_rules != null) { return; }
+        KnowledgeBase.s_rules = new List<KnowledgeRule>();
+        // 1. 先加载用户自定义规则（优先级最高，覆盖默认内置规则）
+        string customPath = KnowledgeBase.CustomRulesPath();
+        if (File.Exists(customPath)) {
+            string customText = File.ReadAllText(customPath);
+            if (customText != null && customText.Length > 0) {
+                KnowledgeBase.ParseRulesJson(customText);
+            }
+        }
+        // 2. 再加载内置/同级规则库
+        string jsonText = "";
+        string extPath = Environment.ExeDir() + "/rules/knowledge.json";
+        if (File.Exists(extPath)) {
+            jsonText = File.ReadAllText(extPath);
+        } else if (File.Exists("rules/knowledge.json")) {
+            jsonText = File.ReadAllText("rules/knowledge.json");
+        } else if (File.EmbedExists("rules/knowledge.json")) {
+            jsonText = File.zan_embed_read("rules/knowledge.json");
+        }
+        if (jsonText != null && jsonText.Length > 0) {
+            KnowledgeBase.ParseRulesJson(jsonText);
+        }
+    }
+
+    public static string CategoryKey(NodeCategory c) {
+        if (c == NodeCategory.System) { return "system"; }
+        if (c == NodeCategory.Software) { return "software"; }
+        if (c == NodeCategory.Cache) { return "cache"; }
+        if (c == NodeCategory.Personal) { return "personal"; }
+        if (c == NodeCategory.SystemFile) { return "system_file"; }
+        return "other";
+    }
+
+    public static string SafetyKey(SafetyLevel s) {
+        if (s == SafetyLevel.Safe) { return "safe"; }
+        if (s == SafetyLevel.Caution) { return "caution"; }
+        return "keep";
+    }
+
+    // 帮它认识更多软件：保存自定义识别规则并立即热生效
+    public static bool AddCustomRule(string needle, NodeCategory cat, SafetyLevel safety, string friendlyName, string description) {
+        return KnowledgeBase.AddCustomRuleToFile(KnowledgeBase.CustomRulesPath(), needle, cat, safety, friendlyName, description);
+    }
+
+    public static bool AddCustomRuleToFile(string filePath, string needle, NodeCategory cat, SafetyLevel safety, string friendlyName, string description) {
+        if (needle == null) { return false; }
+        string clean = needle.Trim().Replace("\\", "/").ToLower();
+        if (clean == "") { return false; }
+        string fn = friendlyName != null && friendlyName.Trim() != "" ? friendlyName.Trim() : clean;
+        string ds = description != null ? description.Trim() : "";
+
+        KnowledgeBase.EnsureLoaded();
+        KnowledgeRule nr = new KnowledgeRule();
+        nr.needle = clean;
+        nr.category = cat;
+        nr.safety = safety;
+        nr.friendlyName = fn;
+        nr.description = ds;
+
+        // 插入内存规则头部（如已有同 needle 先替换），立即热生效
+        bool replaced = false;
+        for (int i = 0; i < KnowledgeBase.s_rules.Count; i = i + 1) {
+            if (KnowledgeBase.s_rules[i].needle == clean) {
+                KnowledgeBase.s_rules[i] = nr;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            List<KnowledgeRule> updated = new List<KnowledgeRule>();
+            updated.Add(nr);
+            for (int i = 0; i < KnowledgeBase.s_rules.Count; i = i + 1) {
+                updated.Add(KnowledgeBase.s_rules[i]);
+            }
+            KnowledgeBase.s_rules = updated;
+        }
+
+        // 持久化到 custom_rules.json
+        JsonValue arr = JsonValue.NewArray();
+        if (File.Exists(filePath)) {
+            string prev = File.ReadAllText(filePath);
+            JsonValue docPrev = prev != null && prev != "" ? JsonValue.Parse(prev) : null;
+            JsonValue oldArr = docPrev != null ? docPrev.Get("rules") : null;
+            if (oldArr != null && oldArr.items != null) {
+                for (int i = 0; i < oldArr.items.Count; i = i + 1) {
+                    JsonValue it = oldArr.items[i];
+                    if (it != null && KnowledgeBase.SafeStr(it, "needle", "").ToLower() != clean) {
+                        arr.Append(it);
+                    }
+                }
+            }
+        }
+        JsonValue item = JsonValue.NewObject();
+        item.PutStr("needle", clean);
+        item.PutStr("category", KnowledgeBase.CategoryKey(cat));
+        item.PutStr("safety", KnowledgeBase.SafetyKey(safety));
+        item.PutStr("friendly", fn);
+        item.PutStr("desc", ds);
+        arr.Append(item);
+
+        JsonValue root = JsonValue.NewObject();
+        root.Put("rules", arr);
+        File.WriteAllText(filePath, root.ToJson());
+        return true;
+    }
+
+    // 原地按最新知识库重新分类已扫描目录树（新增自定义规则后秒生效，免重扫）
+    public static void ReclassifyTree(ScanNode node) {
+        if (node == null) { return; }
+        if (node.path != null && !node.path.EndsWith("::__others__")) {
+            KnowledgeHit hit = KnowledgeBase.Classify(node.path);
+            if (hit != null) {
+                node.category = hit.category;
+                node.safety = hit.safety;
+                node.friendlyName = hit.friendlyName;
+                node.description = hit.description;
+            }
+        }
+        if (node.children != null) {
+            for (int i = 0; i < node.children.Count; i = i + 1) {
+                KnowledgeBase.ReclassifyTree(node.children[i]);
+            }
+        }
+    }
+
+    private static string SafeStr(JsonValue obj, string key, string fallback) {
+        if (obj == null) { return fallback; }
+        string s = obj.Str(key, fallback);
+        return s == null ? fallback : s;
+    }
+
+    private static void ParseRulesJson(string text) {
+        JsonValue root = JsonValue.Parse(text);
+        if (root == null) { return; }
+        JsonValue arr = root.Get("rules");
+        if (arr == null || arr.items == null) { return; }
+        int count = arr.items.Count;
+        for (int i = 0; i < count; i = i + 1) {
+            JsonValue item = arr.items[i];
+            if (item == null) { continue; }
+            KnowledgeRule r = new KnowledgeRule();
+            r.needle = KnowledgeBase.SafeStr(item, "needle", "").ToLower();
+            if (r.needle == "") { continue; }
+            r.category = KnowledgeBase.ParseCategory(KnowledgeBase.SafeStr(item, "category", "other"));
+            r.safety = KnowledgeBase.ParseSafety(KnowledgeBase.SafeStr(item, "safety", "keep"));
+            r.friendlyName = KnowledgeBase.SafeStr(item, "friendly", "");
+            r.description = KnowledgeBase.SafeStr(item, "desc", "");
+            KnowledgeBase.s_rules.Add(r);
+        }
+    }
+
+    public static int RuleCount() {
+        KnowledgeBase.EnsureLoaded();
+        return KnowledgeBase.s_rules.Count;
+    }
+
+    public static NodeCategory ParseCategory(string s) {
+        if (s == "system") { return NodeCategory.System; }
+        if (s == "software") { return NodeCategory.Software; }
+        if (s == "cache") { return NodeCategory.Cache; }
+        if (s == "personal") { return NodeCategory.Personal; }
+        if (s == "system_file") { return NodeCategory.SystemFile; }
+        return NodeCategory.Other;
+    }
+
+    public static SafetyLevel ParseSafety(string s) {
+        if (s == "safe") { return SafetyLevel.Safe; }
+        if (s == "caution") { return SafetyLevel.Caution; }
+        return SafetyLevel.Keep;
+    }
+
+    public static string CategoryLabel(NodeCategory c) {
+        if (c == NodeCategory.System) { return "系统"; }
+        if (c == NodeCategory.Software) { return "软件"; }
+        if (c == NodeCategory.Cache) { return "缓存"; }
+        if (c == NodeCategory.Personal) { return "个人"; }
+        if (c == NodeCategory.SystemFile) { return "系统文件"; }
+        return "其他";
+    }
+
+    public static string SafetyLabel(SafetyLevel s) {
+        if (s == SafetyLevel.Safe) { return "可安全清理"; }
+        if (s == SafetyLevel.Caution) { return "谨慎处理"; }
+        return "请勿删除";
+    }
+
+    // 路径分类（首个命中的规则生效：具体路径排在笼统路径之前；未命中返回 null 由上层决定是否做内容画像兜底）
+    public static KnowledgeHit Classify(string path) {
+        KnowledgeBase.EnsureLoaded();
+        if (path == null || path.Length == 0) { return new KnowledgeHit(); }
+        string lower = path.Replace("\\", "/").ToLower();
+        for (int i = 0; i < KnowledgeBase.s_rules.Count; i = i + 1) {
+            KnowledgeRule r = KnowledgeBase.s_rules[i];
+            // 以“/”结尾的规则只匹配该目录本身及其下级（“/usr/”不会误中“/home/user”）
+            if (lower.Contains(r.needle) || (r.needle.EndsWith("/") && lower + "/" == r.needle)) {
+                KnowledgeHit hit = new KnowledgeHit();
+                hit.category = r.category;
+                hit.safety = r.safety;
+                hit.friendlyName = r.friendlyName;
+                hit.description = r.description;
+                #if !WINDOWS
+                // 规则文案里“盘”是按 Windows 写的，macOS / Linux 换成“卷”的说法
+                hit.description = hit.description.Replace("其他盘", PlatformPaths.OtherVolumeLabel()).Replace("C盘", "系统卷");
+                #endif
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    // 内容画像兜底（仅对 >=50MB 的未命中目录触发；绝不标记为 Safe）
+    public static KnowledgeHit ClassifyByProfile(long totalBytes, long mediaBytes, long docBytes, long archiveBytes, long cacheBytes) {
+        KnowledgeHit hit = new KnowledgeHit();
+        if (totalBytes < 52428800L) {
+            hit.category = NodeCategory.Other;
+            hit.safety = SafetyLevel.Keep;
+            hit.friendlyName = "未识别目录";
+            hit.description = "暂未收录该目录用途，建议打开查看后再决定是否迁移或清理。";
+            return hit;
+        }
+        long half = totalBytes / 2;
+        if (mediaBytes >= half) {
+            hit.category = NodeCategory.Personal;
+            hit.safety = SafetyLevel.Keep;
+            hit.friendlyName = "多媒体文件目录（推测）";
+            hit.description = "目录内主要为视频/音频/图片文件，请勿直接删除，可用「空间搬家」转移到" + PlatformPaths.OtherVolumeLabel() + "。";
+            return hit;
+        }
+        if (docBytes >= half) {
+            hit.category = NodeCategory.Personal;
+            hit.safety = SafetyLevel.Keep;
+            hit.friendlyName = "文档资料目录（推测）";
+            hit.description = "目录内主要为文档或表格文件，建议保留或迁移。";
+            return hit;
+        }
+        if (archiveBytes >= half) {
+            hit.category = NodeCategory.Personal;
+            hit.safety = SafetyLevel.Caution;
+            hit.friendlyName = "压缩包/安装包聚集目录（推测）";
+            hit.description = "包含大量压缩包或镜像文件，确认不再需要后可释放空间。";
+            return hit;
+        }
+        if (cacheBytes >= half) {
+            hit.category = NodeCategory.Cache;
+            hit.safety = SafetyLevel.Caution;
+            hit.friendlyName = "日志/缓存类目录（推测）";
+            hit.description = "主要包含临时、日志或缓存扩展名文件，请确认所属程序已关闭后再清理。";
+            return hit;
+        }
+        hit.category = NodeCategory.Other;
+        hit.safety = SafetyLevel.Keep;
+        hit.friendlyName = "其他大目录";
+        hit.description = "占用空间较大但用途未明，建议在资源管理器中核实或迁移。";
+        return hit;
+    }
+
+    // 扩展名归组：0=other, 1=media, 2=doc, 3=archive, 4=cache
+    public static int ExtGroup(string fileName) {
+        if (fileName == null) { return 0; }
+        int dot = fileName.LastIndexOf(".");
+        if (dot < 0 || dot >= fileName.Length - 1) { return 0; }
+        string ext = fileName.Substring(dot + 1).ToLower();
+        if (ext == "mp4" || ext == "mkv" || ext == "avi" || ext == "mov" || ext == "mp3" || ext == "flac" || ext == "wav" || ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp") {
+            return 1;
+        }
+        if (ext == "pdf" || ext == "doc" || ext == "docx" || ext == "xls" || ext == "xlsx" || ext == "ppt" || ext == "pptx" || ext == "txt" || ext == "md") {
+            return 2;
+        }
+        if (ext == "zip" || ext == "7z" || ext == "rar" || ext == "tar" || ext == "gz" || ext == "iso" || ext == "exe" || ext == "msi") {
+            return 3;
+        }
+        if (ext == "tmp" || ext == "log" || ext == "dmp" || ext == "cache" || ext == "bak" || ext == "chk") {
+            return 4;
+        }
+        return 0;
+    }
+}

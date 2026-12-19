@@ -1,0 +1,442 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Desktop.Management;
+using System.Threading;
+using DiskButler.Models;
+using DiskButler.Platform;
+using DiskButler.Engine;
+
+class EngineTests {
+    static int failures = 0;
+
+    static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            EngineTests.failures = EngineTests.failures + 1;
+        } else {
+            Console.WriteLine("PASS: " + msg);
+        }
+    }
+
+    static void Main() {
+        // 1. KnowledgeBase JSON 加载与分类
+        EngineTests.Assert(KnowledgeBase.RuleCount() >= 40, "KnowledgeBase loaded >= 40 rules (" + Convert.ToString(KnowledgeBase.RuleCount()) + ")");
+        KnowledgeHit wx = KnowledgeBase.Classify("C:\\Users\\Demo\\Documents\\WeChat Files\\wxid_1");
+        EngineTests.Assert(wx != null && wx.category == NodeCategory.Personal && wx.safety == SafetyLevel.Keep, "KnowledgeBase classifies WeChat Files as Personal/Keep");
+        KnowledgeHit unk = KnowledgeBase.ClassifyByProfile(100L * 1048576L, 80L * 1048576L, 0, 0, 0);
+        EngineTests.Assert(unk.category == NodeCategory.Personal && unk.safety == SafetyLevel.Keep, "Profile fallback classifies >=50MB media as Personal/Keep");
+
+        // 2. DiskScanner 目录扫描 + 缓存往返
+        string scanTmp = "D:\\project\\diskbutler\\_scratch\\scan_test";
+        if (Directory.Exists(scanTmp)) { EngineTests.CleanDirForce(scanTmp); }
+        Directory.CreateDirectoryRecursive(scanTmp + "\\sub_a");
+        File.WriteAllText(scanTmp + "\\sub_a\\big.bin", "0123456789ABCDEF");
+        ScanNode root = DiskScanner.Scan(scanTmp, 3, null, null);
+        EngineTests.Assert(root.size == 16L && root.fileCount == 1, "DiskScanner measures exact bytes (16)");
+        DiskScanner.SaveCache("T", root);
+        ScanNode loaded = DiskScanner.LoadCache("T");
+        EngineTests.Assert(loaded != null && loaded.size == 16L && loaded.children.Count == 1, "DiskScanner cache save/load roundtrip");
+        EngineTests.CleanDirForce(scanTmp);
+
+        // 3. CleanupEngine 白名单拒绝 + 重复大文件三段式去重
+        List<string> badIds = new List<string>();
+        badIds.Add("evil-arbitrary-id");
+        CleanupReport badRep = CleanupEngine.RunCleanup(badIds, false);
+        EngineTests.Assert(badRep.errors.Count == 1, "CleanupEngine rejects unknown non-whitelist ID");
+
+        string dupDir = "D:\\project\\diskbutler\\_scratch\\dup_test";
+        if (Directory.Exists(dupDir)) { EngineTests.CleanDirForce(dupDir); }
+        Directory.CreateDirectoryRecursive(dupDir);
+        string payload = "";
+        for (int i = 0; i < 64; i = i + 1) { payload = payload + "DISK_BUTLER_DUP_TEST_0123456789_"; } // 2048 bytes
+        File.WriteAllText(dupDir + "\\a.bin", payload);
+        File.WriteAllText(dupDir + "\\b.bin", payload);
+        File.WriteAllText(dupDir + "\\c.bin", payload + "diff");
+        List<DuplicateGroup> dups = CleanupEngine.FindDuplicateLargeFiles(dupDir, 1024L, null);
+        EngineTests.Assert(dups.Count == 1 && dups[0].files.Count == 2 && dups[0].reclaimableBytes == 2048L, "3-stage duplicate detection finds exact 2-file group");
+        EngineTests.CleanDirForce(dupDir);
+
+        // 4. MigrationEngine 安全黑名单 + 同卷跨卷预检 + 完整事务搬家 & 一键迁回
+        EngineTests.Assert(MigrationEngine.BlockedSourceReason("C:\\") != "", "Migration blocks drive root");
+        EngineTests.Assert(MigrationEngine.BlockedSourceReason("C:\\Windows") != "", "Migration blocks C:\\Windows");
+        EngineTests.Assert(MigrationEngine.BlockedSourceReason("C:\\Users") != "", "Migration blocks C:\\Users");
+
+        // 在 C: 与 D: 之间测试真实的跨盘 Junction 搬家 + 核验 + 台账巡检 + 一键迁回
+        string local = Interop.EnvVar("LOCALAPPDATA");
+        string testSrc = local + "\\DiskButler_MigTestSrc";
+        string testDst = "D:\\project\\diskbutler\\_scratch\\mig_dst";
+        if (Directory.Exists(testSrc)) {
+            int a = PlatformFs.GetFileAttrs(testSrc);
+            if (a != -1 && (a & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) {
+                string e0 = "";
+                PlatformFs.RemoveLink(testSrc, ref e0);
+            } else {
+                EngineTests.CleanDirForce(testSrc);
+            }
+        }
+        if (Directory.Exists(testDst)) { EngineTests.CleanDirForce(testDst); }
+        Directory.CreateDirectoryRecursive(testSrc + "\\nested");
+        File.WriteAllText(testSrc + "\\nested\\data.txt", "migrate-roundtrip-ok");
+
+        MigrationPlan plan = MigrationEngine.Preflight(testSrc, testDst, "junction", "");
+        EngineTests.Assert(plan.ok && plan.fileCount == 1, "Migration preflight C: -> D: passes (" + plan.reason + ")");
+
+        string recId = "test-mig-roundtrip";
+        MigrationReport mrep = MigrationEngine.ExecuteMigration(recId, "测试迁移项", testSrc, testDst, "junction", "", null, null);
+        EngineTests.Assert(mrep.ok && mrep.filesVerified == 1, "Migration execute succeeds (" + mrep.message + ")");
+        EngineTests.Assert(PlatformFs.GetLinkTarget(testSrc) != "", "Junction created at original C: path");
+        EngineTests.Assert(File.ReadAllText(testSrc + "\\nested\\data.txt") == "migrate-roundtrip-ok", "Original path reads migrated data transparently");
+
+        List<MigrationRecord> ledger = MigrationEngine.LoadAndCheckLedger();
+        bool foundHealthy = false;
+        for (int i = 0; i < ledger.Count; i = i + 1) {
+            if (ledger[i].id == recId && ledger[i].health == "healthy") { foundHealthy = true; }
+        }
+        EngineTests.Assert(foundHealthy, "Migration ledger records healthy entry");
+
+        MigrationReport rrep = MigrationEngine.RollbackMigration(recId);
+        EngineTests.Assert(rrep.ok && rrep.filesVerified == 1, "One-click rollback succeeds (" + rrep.message + ")");
+        EngineTests.Assert(PlatformFs.GetLinkTarget(testSrc) == "", "Junction removed after rollback");
+        EngineTests.Assert(File.ReadAllText(testSrc + "\\nested\\data.txt") == "migrate-roundtrip-ok", "Data restored to original C: path");
+        EngineTests.CleanDirForce(testSrc);
+
+        // 5. SystemAudit 启动项与内存测试
+        List<StartupAuditItem> startups = SystemAudit.ListStartupItems();
+        List<ProcessMemoryItem> procs = SystemAudit.TopMemoryProcesses();
+        EngineTests.Assert(procs.Count > 0 && procs[0].memoryBytes > 0, "TopMemoryProcesses returns grouped process list (" + Convert.ToString(procs.Count) + ")");
+        Console.WriteLine("INFO: Startup items discovered=" + Convert.ToString(startups.Count));
+
+        // 6. 并行扫描器 + 零分配 FastMeasureSubtree + ListFixedDrives 实测
+        List<string> fixedDrvs = PlatformFs.ListVolumes();
+        EngineTests.Assert(fixedDrvs.Count >= 1 && fixedDrvs.Contains("C:\\"), "ListFixedDrives enumerates C:\\ (" + Convert.ToString(fixedDrvs.Count) + " drives)");
+
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        ScanNode sys32 = DiskScanner.Scan("C:\\Windows\\System32", 2, null, null);
+        long dtScan = DateTime.GetCurrentUnixMilliseconds() - t0;
+        long[] bf = new long[2];
+        long t1 = DateTime.GetCurrentUnixMilliseconds();
+        PlatformFs.FastMeasureSubtree("C:\\Windows\\System32", 0L, null, bf);
+        long dtFast = DateTime.GetCurrentUnixMilliseconds() - t1;
+        EngineTests.Assert(sys32 != null && sys32.fileCount > 100 && bf[1] > 100L,
+            "Parallel DiskScanner (" + Convert.ToString(dtScan) + " ms, " + Convert.ToString(sys32.fileCount)
+            + " files) & FastMeasureSubtree (" + Convert.ToString(dtFast) + " ms, " + Convert.ToString(bf[1]) + " files)");
+
+        long t2 = DateTime.GetCurrentUnixMilliseconds();
+        List<CleanupItem> cItems = CleanupEngine.ScanCandidates();
+        long dtClean = DateTime.GetCurrentUnixMilliseconds() - t2;
+        bool hasGranularTemp = false;
+        for (int i = 0; i < cItems.Count; i = i + 1) {
+            if (cItems[i].id.StartsWith("temp-sub|") || cItems[i].id.StartsWith("temp-files|")) {
+                hasGranularTemp = true;
+                break;
+            }
+        }
+        EngineTests.Assert(cItems.Count >= 18 && hasGranularTemp,
+            "Parallel CleanupEngine scanned " + Convert.ToString(cItems.Count) + " deep items (including granular Temp) in " + Convert.ToString(dtClean) + " ms");
+
+        // 7. LargeFileEngine 保护禁区 + 小白红绿灯分类 + 8 核并行扫描 + 无损移到D盘
+        EngineTests.Assert(LargeFileEngine.IsProtectedSystemPath("C:\\Windows\\System32\\ntoskrnl.exe"), "LargeFileEngine blocks C:\\Windows path");
+        EngineTests.Assert(LargeFileEngine.IsProtectedSystemPath("C:\\hiberfil.sys"), "LargeFileEngine blocks C:\\hiberfil.sys");
+        EngineTests.Assert(!LargeFileEngine.IsProtectedSystemPath("C:\\Users\\Demo\\Downloads\\setup.exe"), "LargeFileEngine allows user Downloads file");
+
+        LargeFileItem lfExe = LargeFileEngine.ClassifyLargeFile("C:\\Users\\Demo\\Downloads\\installer.exe", "installer.exe", 200000000L, 0L, 0L);
+        LargeFileItem lfMp4 = LargeFileEngine.ClassifyLargeFile("C:\\Users\\Demo\\Videos\\demo.mp4", "demo.mp4", 300000000L, 0L, 0L);
+        LargeFileItem lfVhdx = LargeFileEngine.ClassifyLargeFile("C:\\Users\\Demo\\wsl\\ext4.vhdx", "ext4.vhdx", 500000000L, 0L, 0L);
+        EngineTests.Assert(lfExe.adviceLevel == "safe_recycle" && !lfExe.protectedFile, "LargeFileEngine classifies .exe as safe_recycle");
+        EngineTests.Assert(lfMp4.adviceLevel == "move_d" && !lfMp4.protectedFile, "LargeFileEngine classifies .mp4 as move_d");
+        EngineTests.Assert(lfVhdx.adviceLevel == "protected" && lfVhdx.protectedFile, "LargeFileEngine locks .vhdx as protected");
+
+        List<string> blockSys = new List<string>();
+        blockSys.Add("C:\\Windows\\explorer.exe");
+        LargeFileActionReport sysBlockRep = LargeFileEngine.MoveFilesToRecycleBin(blockSys);
+        EngineTests.Assert(sysBlockRep.processedCount == 0 && sysBlockRep.skippedCount == 1, "LargeFileEngine refuses to recycle C:\\Windows\\explorer.exe");
+
+        string lfDir = "D:\\project\\diskbutler\\_scratch\\lf_scan";
+        if (Directory.Exists(lfDir)) { EngineTests.CleanDirForce(lfDir); }
+        Directory.CreateDirectoryRecursive(lfDir + "\\sub1");
+        Directory.CreateDirectoryRecursive(lfDir + "\\sub2");
+        File.WriteAllText(lfDir + "\\sub1\\small.txt", "tiny");
+        File.WriteAllText(lfDir + "\\sub1\\big_setup.exe", payload);
+        File.WriteAllText(lfDir + "\\sub2\\big_video.mp4", payload + payload);
+        List<LargeFileItem> lfFound = LargeFileEngine.ScanLargeFiles(lfDir, 1024L, null, null);
+        EngineTests.Assert(lfFound.Count == 2 && lfFound[0].name == "big_video.mp4" && lfFound[1].name == "big_setup.exe",
+            "LargeFileEngine parallel scan finds & sorts top large files (" + Convert.ToString(lfFound.Count) + ")");
+        EngineTests.CleanDirForce(lfDir);
+
+        string lfMoveDir = local + "\\DiskButler_LfMoveSrc";
+        if (Directory.Exists(lfMoveDir)) { EngineTests.CleanDirForce(lfMoveDir); }
+        Directory.CreateDirectoryRecursive(lfMoveDir);
+        string lfMoveFile = lfMoveDir + "\\diskbutler_unit_test_clip.mp4";
+        File.WriteAllText(lfMoveFile, "lossless-move-test-ok");
+        List<string> moveList = new List<string>();
+        moveList.Add(lfMoveFile);
+        LargeFileActionReport mvRep = LargeFileEngine.MoveFilesToDrive(moveList, "D:\\");
+        string movedDst = "D:\\DiskButler_BigFiles\\diskbutler_unit_test_clip.mp4";
+        EngineTests.Assert(mvRep.processedCount == 1 && !File.Exists(lfMoveFile) && File.Exists(movedDst) && File.ReadAllText(movedDst) == "lossless-move-test-ok",
+            "LargeFileEngine MoveFilesToDrive verified lossless transfer C: -> D:");
+        if (File.Exists(movedDst)) { try { File.Delete(movedDst); } catch (Exception) { } }
+        EngineTests.CleanDirForce(lfMoveDir);
+
+        // 8. SystemAudit 启动建议分级 + HKCU Run 暂停/启用/防误删拦截/安全删除闭环
+        StartupAuditItem sKeep = new StartupAuditItem();
+        sKeep.name = "SecurityHealth";
+        sKeep.command = "C:\\Windows\\System32\\SecurityHealthSystray.exe";
+        sKeep.canToggle = true;
+        SystemAudit.ClassifyStartupAdvice(sKeep);
+        EngineTests.Assert(sKeep.adviceLevel == "keep" && !sKeep.canDelete, "Startup advice locks SecurityHealth as keep/non-deletable");
+
+        StartupAuditItem sDis = new StartupAuditItem();
+        sDis.name = "WeChat";
+        sDis.command = "C:\\Program Files\\Tencent\\WeChat\\WeChat.exe";
+        sDis.canToggle = true;
+        SystemAudit.ClassifyStartupAdvice(sDis);
+        EngineTests.Assert(sDis.adviceLevel == "disable" && sDis.canDelete, "Startup advice marks WeChat as disable/deletable");
+
+        StartupAuditItem sOpt = new StartupAuditItem();
+        sOpt.name = "electron.app.Notion";
+        sOpt.command = "\"C:\\Users\\QQ\\AppData\\Local\\Programs\\Notion\\Notion.exe\" --hidden";
+        sOpt.canToggle = true;
+        SystemAudit.ClassifyStartupAdvice(sOpt);
+        EngineTests.Assert(sOpt.adviceLevel == "optional" && sOpt.canDelete, "Startup advice does not false-match username QQ or runtime path");
+
+        string tmpRunName = "DiskButler_UnitTest_Run";
+        string tmpRunId = "hkcu_run|" + tmpRunName;
+        nint kRunTest = Registry.OpenKey(Registry.Hkcu(), "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", true);
+        EngineTests.Assert(kRunTest != 0, "Open HKCU Run writable for startup lifecycle test");
+        if (kRunTest != 0) {
+            Registry.SetString(kRunTest, tmpRunName, "C:\\Windows\\notepad.exe");
+            Registry.CloseKey(kRunTest);
+
+            bool paused = SystemAudit.SetStartupEnabled(tmpRunId, false);
+            List<StartupAuditItem> afterPause = SystemAudit.ListStartupItems();
+            bool foundPaused = false;
+            for (int i = 0; i < afterPause.Count; i = i + 1) {
+                if (afterPause[i].id == tmpRunId && !afterPause[i].enabled) { foundPaused = true; }
+            }
+            EngineTests.Assert(paused && foundPaused, "Startup item pause (disable) persisted in StartupApproved");
+
+            bool resumed = SystemAudit.SetStartupEnabled(tmpRunId, true);
+            List<StartupAuditItem> afterResume = SystemAudit.ListStartupItems();
+            bool foundEnabled = false;
+            for (int i = 0; i < afterResume.Count; i = i + 1) {
+                if (afterResume[i].id == tmpRunId && afterResume[i].enabled) { foundEnabled = true; }
+            }
+            EngineTests.Assert(resumed && foundEnabled, "Startup item resume (enable) persisted in StartupApproved");
+
+            string delMsg = "";
+            bool blockedKeep = !SystemAudit.DeleteStartupItem(tmpRunId, "keep", ref delMsg);
+            EngineTests.Assert(blockedKeep, "DeleteStartupItem blocks keep-level protected items");
+
+            bool deleted = SystemAudit.DeleteStartupItem(tmpRunId, "optional", ref delMsg);
+            List<StartupAuditItem> afterDel = SystemAudit.ListStartupItems();
+            bool stillExists = false;
+            for (int i = 0; i < afterDel.Count; i = i + 1) {
+                if (afterDel[i].id == tmpRunId) { stillExists = true; }
+            }
+            EngineTests.Assert(deleted && !stillExists, "DeleteStartupItem cleanly removes HKCU Run entry");
+        }
+
+        // 9. 6 类空间构成统计 + 缓存时间戳 + 帮它认识更多软件热生效
+        ScanNode bkRoot = new ScanNode();
+        bkRoot.name = "C:\\";
+        bkRoot.path = "C:\\";
+        bkRoot.size = 1000L;
+        bkRoot.category = NodeCategory.Other;
+        ScanNode bkSys = new ScanNode();
+        bkSys.name = "Windows";
+        bkSys.path = "C:\\Windows";
+        bkSys.size = 400L;
+        bkSys.category = NodeCategory.System;
+        ScanNode bkSoft = new ScanNode();
+        bkSoft.name = "CustomGameApp";
+        bkSoft.path = "C:\\CustomGameApp";
+        bkSoft.size = 300L;
+        bkSoft.category = NodeCategory.Other;
+        ScanNode bkCache = new ScanNode();
+        bkCache.name = "Temp";
+        bkCache.path = "C:\\Temp";
+        bkCache.size = 100L;
+        bkCache.category = NodeCategory.Cache;
+        bkRoot.children.Add(bkSys);
+        bkRoot.children.Add(bkSoft);
+        bkRoot.children.Add(bkCache);
+
+        CategoryBreakdown bk = DiskScanner.ComputeBreakdown(bkRoot);
+        EngineTests.Assert(bk.systemBytes == 400L && bk.cacheBytes == 100L && bk.otherBytes == 500L && bk.totalBytes == 1000L,
+            "ComputeBreakdown conserves total bytes across 6 categories");
+        EngineTests.Assert(DiskScanner.FormatRelativeTime(1000L, 1020L).Contains("刚刚"), "FormatRelativeTime just now");
+        EngineTests.Assert(DiskScanner.FormatRelativeTime(1000L, 1000L + 7L * 86400L).Contains("7 天前"), "FormatRelativeTime days ago");
+
+        string tmpRuleDir = Interop.EnvVar("TEMP") + "\\DiskButler_RuleTest";
+        if (!Directory.Exists(tmpRuleDir)) { Directory.CreateDirectory(tmpRuleDir); }
+        string tmpRuleFile = tmpRuleDir + "\\custom_rules_test.json";
+        bool addedRule = KnowledgeBase.AddCustomRuleToFile(tmpRuleFile, "customgameapp", NodeCategory.Software, SafetyLevel.Keep, "自定义测试游戏", "用户手动标注的游戏本体");
+        EngineTests.Assert(addedRule && File.Exists(tmpRuleFile), "AddCustomRuleToFile persists custom rule json");
+        KnowledgeBase.ReclassifyTree(bkRoot);
+        EngineTests.Assert(bkSoft.category == NodeCategory.Software && bkSoft.friendlyName == "自定义测试游戏",
+            "ReclassifyTree hot-updates scanned node without rescan");
+        CategoryBreakdown bk2 = DiskScanner.ComputeBreakdown(bkRoot);
+        EngineTests.Assert(bk2.softwareBytes == 300L && bk2.otherBytes == 200L,
+            "ComputeBreakdown reflects hot-updated custom rule immediately");
+
+        EngineTests.CleanDirForce(tmpRuleDir);
+
+        // 10. 深度 Temp 拆解 + 路径防穿越安全校验 + namePrefixFilter 白名单过滤
+        List<CleanupRuleDef> wl = CleanupEngine.BuildWhitelist();
+        EngineTests.Assert(wl.Count >= 16, "CleanupEngine BuildWhitelist has >= 16 deep rules (" + Convert.ToString(wl.Count) + ")");
+
+        string userTemp = Interop.EnvVar("LOCALAPPDATA") + "\\Temp";
+        EngineTests.Assert(CleanupEngine.IsSafeCleanupTargetPath(userTemp + "\\some_app_cache", false), "IsSafeCleanupTargetPath allows Temp subdir");
+        EngineTests.Assert(!CleanupEngine.IsSafeCleanupTargetPath(userTemp, false), "IsSafeCleanupTargetPath rejects deleting Temp root itself");
+        EngineTests.Assert(CleanupEngine.IsSafeCleanupTargetPath(userTemp, true), "IsSafeCleanupTargetPath allows Temp root when directFilesOnly=true");
+        EngineTests.Assert(!CleanupEngine.IsSafeCleanupTargetPath(userTemp + "\\..\\Documents", false), "IsSafeCleanupTargetPath blocks parent traversal");
+        EngineTests.Assert(!CleanupEngine.IsSafeCleanupTargetPath("C:\\Windows\\System32", false), "IsSafeCleanupTargetPath blocks System32");
+
+        List<string> forged = new List<string>();
+        forged.Add("temp-sub|C:\\Windows\\System32");
+        forged.Add("temp-sub|" + userTemp + "\\..\\Desktop");
+        CleanupReport forgedRep = CleanupEngine.RunCleanup(forged, false);
+        EngineTests.Assert(forgedRep.errors.Count == 2 && forgedRep.deletedFiles == 0, "RunCleanup rejects forged temp-sub path traversal");
+
+        EngineTests.Assert(CleanupEngine.MatchNamePrefix("thumbcache_256.db", "thumbcache_|iconcache_"), "MatchNamePrefix allows thumbcache_*.db");
+        EngineTests.Assert(CleanupEngine.MatchNamePrefix("iconcache_idx.db", "thumbcache_|iconcache_"), "MatchNamePrefix allows iconcache_*.db");
+        EngineTests.Assert(!CleanupEngine.MatchNamePrefix("ExplorerStartupLog.etl", "thumbcache_|iconcache_"), "MatchNamePrefix protects ExplorerStartupLog.etl");
+        EngineTests.Assert(!CleanupEngine.MatchNamePrefix("NotifyIcon", "thumbcache_|iconcache_"), "MatchNamePrefix protects NotifyIcon");
+
+        string syntheticTempSub = userTemp + "\\DiskButler_UnitTest_TempSub";
+        if (Directory.Exists(syntheticTempSub)) { EngineTests.CleanDirForce(syntheticTempSub); }
+        Directory.CreateDirectoryRecursive(syntheticTempSub + "\\nested");
+        string freshJunk = syntheticTempSub + "\\nested\\fresh.tmp";
+        string oldJunk = syntheticTempSub + "\\nested\\old.tmp";
+        File.WriteAllText(freshJunk, "fresh-24h-protected");
+        File.WriteAllText(oldJunk, "old-3days-cleanable");
+        long threeDaysAgo = PlatformFs.CurrentFileTimeTicks() - 3L * 864000000000L;
+        bool backdated = PlatformFs.SetFileLastWriteTicks(oldJunk, threeDaysAgo);
+        EngineTests.Assert(backdated, "SetFileLastWriteTicks backdates synthetic old temp file");
+
+        List<string> cleanTempIds = new List<string>();
+        cleanTempIds.Add("temp-sub|" + syntheticTempSub);
+        CleanupReport tempRep = CleanupEngine.RunCleanup(cleanTempIds, false);
+        EngineTests.Assert(tempRep.deletedFiles >= 1 && !File.Exists(oldJunk) && File.Exists(freshJunk),
+            "RunCleanup deletes >=24h old temp file while preserving <24h fresh file");
+        EngineTests.CleanDirForce(syntheticTempSub);
+
+        // 也验证仅含过期文件的 temp-sub 会连带清理空子目录
+        Directory.CreateDirectoryRecursive(syntheticTempSub + "\\nested");
+        string oldOnly = syntheticTempSub + "\\nested\\old_only.tmp";
+        File.WriteAllText(oldOnly, "old-only-payload");
+        PlatformFs.SetFileLastWriteTicks(oldOnly, threeDaysAgo);
+        CleanupReport tempRep2 = CleanupEngine.RunCleanup(cleanTempIds, false);
+        EngineTests.Assert(tempRep2.deletedFiles >= 1 && !Directory.Exists(syntheticTempSub),
+            "RunCleanup deletes approved temp-sub directory cleanly once empty");
+        if (Directory.Exists(syntheticTempSub)) { EngineTests.CleanDirForce(syntheticTempSub); }
+
+        // 11. DiskAdvisor 智能向导三色分诊（可直接清理 / 建议无损转移 / 系统锁定勿删）与体积排序
+        List<AdvisorRowVm> preview = DiskAdvisor.BuildInitialPreview("D盘");
+        bool hasAdvClean = false;
+        bool hasAdvMig = false;
+        bool hasAdvKeep = false;
+        for (int i = 0; i < preview.Count; i = i + 1) {
+            if (preview[i].ActionKind == "clean") { hasAdvClean = true; }
+            if (preview[i].ActionKind == "migrate") { hasAdvMig = true; }
+            if (preview[i].ActionKind == "keep") { hasAdvKeep = true; }
+        }
+        EngineTests.Assert(preview.Count >= 6 && hasAdvClean && hasAdvKeep,
+            "DiskAdvisor BuildInitialPreview exposes clean & keep items (" + Convert.ToString(preview.Count) + ")");
+
+        CleanupItem mockSafe = new CleanupItem();
+        mockSafe.id = "user-temp";
+        mockSafe.name = "用户临时目录";
+        mockSafe.size = 150L * 1048576L;
+        mockSafe.description = "临时文件";
+        AdvisorRowVm rSafe = DiskAdvisor.MakeCleanupAdvisorRow(mockSafe, true);
+        EngineTests.Assert(rSafe.ActionKind == "clean" && rSafe.VerdictBadge == "可直接清理" && rSafe.ActionBtnText == "预览清理",
+            "DiskAdvisor classifies safe cleanup item as 可直接清理");
+
+        MigrationCandidate mockMig = new MigrationCandidate();
+        mockMig.id = "wechat-files";
+        mockMig.name = "微信聊天记录";
+        mockMig.sourcePath = "C:\\Users\\Demo\\Documents\\WeChat Files";
+        mockMig.strategy = "junction";
+        mockMig.sizeBytes = 500L * 1048576L;
+        mockMig.note = "聊天文件";
+        AdvisorRowVm rMig = DiskAdvisor.MakeMigrateAdvisorRow(mockMig, "D盘");
+        EngineTests.Assert(rMig.ActionKind == "migrate" && rMig.VerdictBadge == "建议移到D盘" && rMig.ActionBtnText == "去转移",
+            "DiskAdvisor classifies migration candidate as 建议移到D盘");
+
+        AdvisorRowVm rKeep = DiskAdvisor.MakeProtectedAdvisorRow("sys-hiberfil", "休眠文件", "C:\\hiberfil.sys", 300L * 1048576L, "勿删");
+        List<AdvisorRowVm> toSort = new List<AdvisorRowVm>();
+        toSort.Add(rSafe);
+        toSort.Add(rKeep);
+        toSort.Add(rMig);
+        DiskAdvisor.SortBySizeDesc(toSort);
+        EngineTests.Assert(toSort[0].Key == rMig.Key && toSort[1].Key == rKeep.Key && toSort[2].Key == rSafe.Key,
+            "DiskAdvisor SortBySizeDesc puts largest space consumers first");
+
+        // 12. 迁移前程序退出检测 + 系统进程保护 + 一键关闭后复检放行闭环
+        EngineTests.Assert(PlatformProcess.IsProtectedSystemProcess("explorer.exe") && PlatformProcess.IsProtectedSystemProcess("C:\\Windows\\System32\\svchost.exe")
+            && PlatformProcess.IsProtectedSystemProcess("DiskButler.exe"),
+            "IsProtectedSystemProcess locks Windows core processes and self");
+        EngineTests.Assert(!PlatformProcess.IsProtectedSystemProcess("WeChat.exe") && !PlatformProcess.IsProtectedSystemProcess("ping.exe"),
+            "IsProtectedSystemProcess allows normal user apps");
+
+        List<string> infWx = MigrationEngine.InferProcessTargets("C:\\Users\\Demo\\Documents\\WeChat Files", "");
+        EngineTests.Assert(infWx.Contains("wechat.exe") && infWx.Contains("weixin.exe"),
+            "InferProcessTargets derives wechat.exe & weixin.exe from path");
+        List<string> infCode = MigrationEngine.InferProcessTargets("C:\\Users\\Demo\\.vscode\\extensions", "code");
+        EngineTests.Assert(infCode.Contains("code.exe"), "InferProcessTargets derives code.exe");
+
+        // 自保护校验：绝不允许关闭自身 PID
+        List<int> selfList = new List<int>();
+        selfList.Add(PlatformProcess.CurrentPid());
+        ProcessCloseReport selfClose = MigrationEngine.CloseBlockingProcesses(selfList, 300);
+        EngineTests.Assert(selfClose.closedCount == 0 && selfClose.skippedProtectedCount == 1,
+            "CloseBlockingProcesses refuses to kill self PID");
+
+        // 真实用户子进程检测 -> 一键关闭 -> 复检放行闭环
+        string procSrc = local + "\\DiskButler_ProcMigTestSrc";
+        string procDst = "D:\\project\\diskbutler\\_scratch\\proc_mig_dst";
+        if (Directory.Exists(procSrc)) { EngineTests.CleanDirForce(procSrc); }
+        if (Directory.Exists(procDst)) { EngineTests.CleanDirForce(procDst); }
+        Directory.CreateDirectoryRecursive(procSrc);
+        File.WriteAllText(procSrc + "\\sample.txt", "process-check-payload");
+
+        List<string> pingArgs = new List<string>();
+        pingArgs.Add("127.0.0.1");
+        pingArgs.Add("-n");
+        pingArgs.Add("12");
+        int spawnRc = Process.StartDetachedSafe("C:\\Windows\\System32\\ping.exe", pingArgs);
+        Thread.Sleep(250);
+        MigrationPlan blockedPlan = MigrationEngine.Preflight(procSrc, procDst, "junction", "ping");
+        EngineTests.Assert(spawnRc == 0 && !blockedPlan.ok && blockedPlan.canAutoClose && blockedPlan.runningProcessPids.Count > 0,
+            "Migration Preflight detects running target process and enables one-click close (" + blockedPlan.reason + ")");
+
+        ProcessCloseReport closeRep = MigrationEngine.CloseBlockingProcesses(blockedPlan.runningProcessPids, 600);
+        MigrationPlan afterClosePlan = MigrationEngine.Preflight(procSrc, procDst, "junction", "ping");
+        EngineTests.Assert((closeRep.closedCount >= 1 && afterClosePlan.ok) || (closeRep.failedCount > 0 && !afterClosePlan.ok),
+            "Graceful close or continued preflight block without forced exit (" + closeRep.message + ")");
+        EngineTests.CleanDirForce(procSrc);
+
+        if (EngineTests.failures > 0) {
+            Console.WriteLine("TOTAL FAILURES: " + Convert.ToString(EngineTests.failures));
+            Environment.Exit(1);
+        } else {
+            Console.WriteLine("ALL ENGINE TESTS PASSED!");
+        }
+    }
+
+    static void CleanDirForce(string dir) {
+        if (!Directory.Exists(dir)) { return; }
+        List<string> files = Directory.GetFileNames(dir);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            try { File.Delete(dir + "\\" + files[i]); } catch (Exception) { }
+        }
+        List<string> dirs = Directory.GetDirectories(dir);
+        for (int i = 0; i < dirs.Count; i = i + 1) {
+            EngineTests.CleanDirForce(dir + "\\" + dirs[i]);
+        }
+        try { Directory.Delete(dir); } catch (Exception) { }
+    }
+}

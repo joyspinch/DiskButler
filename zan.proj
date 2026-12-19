@@ -1,0 +1,7 @@
+name = DiskButler
+type = gui
+entry = src/DiskButler.zan
+target = exe
+icon = packaging/icons/DiskButler.ico
+gen.embed = src/DiskButler.html, rules/knowledge.json, assets
+capabilities = ["Clipboard", "File", "Native", "Process", "Registry"]

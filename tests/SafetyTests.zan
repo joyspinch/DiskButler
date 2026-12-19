@@ -1,0 +1,118 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Threading;
+using DiskButler.Engine;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+// 只在新建的临时目录中写入夹具。跨卷测试要求调用者显式提供隔离的应用数据目录和目标父目录。
+class SafetyTests {
+    static int failures = 0;
+    static void Check(bool pass, string name) {
+        Console.WriteLine((pass ? "PASS " : "FAIL ") + name);
+        if (!pass) { SafetyTests.failures = SafetyTests.failures + 1; }
+    }
+    static void Main() {
+        string run = "diskbutler-check-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        string root = PlatformPaths.Combine(Path.GetTempPath(), run);
+        if (PlatformFs.GetFileAttrs(root) != -1) { Environment.Exit(2); return; }
+        Directory.CreateDirectoryRecursive(root);
+        string a = PlatformPaths.Combine(root, "电影.mp4");
+        string b = PlatformPaths.Combine(root, "other.mp4");
+        File.WriteAllText(a, "aaaa");
+        File.WriteAllText(b, "bbbb");
+        SafetyTests.Check(PlatformFs.PlainPath(a) && !PlatformFs.PlainPath("../test") && !PlatformFs.PlainPath(PlatformPaths.Combine(root, "../test")), "absolute paths, traversal refused");
+        SafetyTests.Check(!PlatformFs.SameContent(a, b, 4L), "same size with different content rejected");
+        SafetyTests.Check(!PlatformFs.CopyFilePreserve(a, b) && File.ReadAllText(b) == "bbbb", "existing file never overwritten");
+        string c = PlatformPaths.Combine(root, "copy.bin");
+        SafetyTests.Check(PlatformFs.CopyFilePreserve(a, c) && PlatformFs.SameContent(a, c, 4L), "equal content verified");
+        SafetyTests.Check(PlatformFs.DeletePlainFile(c) && !File.Exists(c) && !PlatformFs.DeletePlainFile(c)
+            && !PlatformFs.DeletePlainFile(root) && Directory.Exists(root), "only successful regular file deletion is counted");
+        string folder = PlatformPaths.Combine(root, "整理");
+        string category = PlatformPaths.Combine(folder, "视频");
+        Directory.CreateDirectoryRecursive(category);
+        string existing = PlatformPaths.Combine(category, "电影.mp4");
+        File.WriteAllText(existing, "keep");
+        List<string> paths = new List<string>();
+        paths.Add(a);
+        LargeFileActionReport organized = LargeFileEngine.MoveIntoFolder(paths, folder, true);
+        string numbered = PlatformPaths.Combine(category, "电影_1.mp4");
+        SafetyTests.Check(organized.processedCount == 1 && File.ReadAllText(existing) == "keep" && File.Exists(numbered)
+            && File.ReadAllText(numbered) == "aaaa" && !File.Exists(a), "organize into category without collision: " + organized.message);
+        string backup = PlatformPaths.Combine(root, "backup.bak");
+        File.WriteAllText(backup, "keep");
+        paths.Clear(); paths.Add(backup);
+        SafetyTests.Check(LargeFileEngine.MoveIntoFolder(paths, folder, true).processedCount == 0 && File.Exists(backup), "backup protected even outside UI");
+        string linked = PlatformPaths.Combine(root, "alias");
+        string err = "";
+        if (PlatformFs.CreateLink(linked, folder, ref err)) {
+            SafetyTests.Check(!PlatformFs.PlainPath(PlatformPaths.Combine(linked, "child")), "ancestor link refused");
+            PlatformFs.RemoveLink(linked, ref err);
+        } else { SafetyTests.Check(false, "link fixture: " + err); }
+        List<string> ids = new List<string>();
+        ids.Add("not-allowed"); ids.Add("recycle-bin");
+        SafetyTests.Check(CleanupEngine.RunCleanup(ids, false).errors.Count == 1, "empty trash cannot be batched");
+        CleanupItem caution = new CleanupItem();
+        caution.id = "recycle-bin"; caution.safety = SafetyLevel.Caution;
+        SafetyTests.Check(DiskAdvisor.MakeCleanupAdvisorRow(caution, true).VerdictBadge == "需确认", "trash excluded from quick clean");
+        #if WINDOWS
+        string temp = PlatformPaths.Combine(PlatformPaths.Combine(Interop.EnvVar("LOCALAPPDATA"), "Temp"), run);
+        if (PlatformFs.GetFileAttrs(temp) != -1) { Environment.Exit(2); return; }
+        Directory.CreateDirectoryRecursive(temp);
+        string old = PlatformPaths.Combine(temp, "old.tmp");
+        string recent = PlatformPaths.Combine(temp, "recent.tmp");
+        File.WriteAllText(old, "old");
+        File.WriteAllText(recent, "new");
+        PlatformFs.SetFileLastWriteTicks(old, PlatformFs.CurrentFileTimeTicks() - 3L * CleanupEngine.ONE_DAY_FILETIME_TICKS);
+        ids.Clear(); ids.Add("temp-sub|" + temp);
+        FileStream locked = FileStream.OpenRead(old);
+        CleanupReport blocked = CleanupEngine.RunCleanup(ids, false);
+        locked.Close();
+        SafetyTests.Check(blocked.deletedFiles == 0 && blocked.freedBytes == 0L && File.Exists(old), "locked file not counted as reclaimed");
+        CleanupReport cleaned = CleanupEngine.RunCleanup(ids, false);
+        SafetyTests.Check(cleaned.deletedFiles == 1 && cleaned.freedBytes == 3L && File.Exists(recent) && !File.Exists(old), "only old files in approved temp child deleted");
+        File.Delete(recent);
+        if (File.Exists(old)) { File.Delete(old); }
+        Directory.Delete(temp);
+        #endif
+        string cross = Environment.GetEnvironmentVariable("DISKBUTLER_TEST_DEST");
+        if (cross != null && cross != "" && Directory.Exists(cross) && !File.Exists(MigrationEngine.LedgerPath())
+            && PlatformFs.VolumeRootOf(cross) != PlatformFs.VolumeRootOf(root)) {
+            string src = PlatformPaths.Combine(root, "nested");
+            string dst = PlatformPaths.Combine(cross, run);
+            if (PlatformFs.GetFileAttrs(dst) != -1) { Environment.Exit(2); return; }
+            Directory.CreateDirectoryRecursive(src);
+            string file = PlatformPaths.Combine(src, "example.txt");
+            File.WriteAllText(file, "data");
+            Directory.CreateDirectoryRecursive(dst);
+            string clash = PlatformPaths.Combine(dst, "example.txt");
+            File.WriteAllText(clash, "diff");
+            SafetyTests.Check(!MigrationEngine.Preflight(src, dst, "junction", "").ok && File.ReadAllText(clash) == "diff", "nonempty destination refused");
+            File.Delete(clash);
+            CancellationTokenSource stop = new CancellationTokenSource();
+            MigrationReport cancelled = MigrationEngine.ExecuteMigration(run, run, src, dst, "junction", "", stop.Token,
+                (int progress, string text) => { if (progress >= 80) { stop.Cancel(); } });
+            SafetyTests.Check(!cancelled.ok && File.Exists(file) && PlatformFs.GetLinkTarget(src) == "", "cancel before switch: " + cancelled.message);
+            if (File.Exists(clash)) {
+                File.WriteAllText(clash, "diff");
+                MigrationReport conflict = MigrationEngine.ExecuteMigration(run, run, src, dst, "junction", "", null, null);
+                SafetyTests.Check(!conflict.ok && File.ReadAllText(clash) == "diff" && File.ReadAllText(file) == "data", "resume refuses same-length changed copy");
+                File.WriteAllText(clash, "data");
+            }
+            string fresh = dst;
+            MigrationReport moved = MigrationEngine.ExecuteMigration(run, run, src, fresh, "junction", "", null, null);
+            SafetyTests.Check(moved.ok && PlatformFs.GetLinkTarget(src) == fresh && File.ReadAllText(file) == "data", "cross-volume move: " + moved.message);
+            if (moved.ok) {
+                File.WriteAllText(file, "updated");
+                MigrationReport back = MigrationEngine.RollbackMigration(run);
+                SafetyTests.Check(back.ok && PlatformFs.GetLinkTarget(src) == "" && File.ReadAllText(file) == "updated" && !Directory.Exists(fresh), "rollback preserves changes: " + back.message);
+            }
+            if (File.Exists(clash)) { File.Delete(clash); }
+            if (Directory.Exists(dst) && Directory.GetPaths(dst).Count == 0) { Directory.Delete(dst); }
+        }
+        Console.WriteLine("FAILURES " + Convert.ToString(SafetyTests.failures));
+        if (SafetyTests.failures == 0 && PlatformFs.PlainPath(root) && root == PlatformPaths.Combine(Path.GetTempPath(), run)) { Directory.DeleteRecursive(root); }
+        Environment.Exit(SafetyTests.failures);
+    }
+}

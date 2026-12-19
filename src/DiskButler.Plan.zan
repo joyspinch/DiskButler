@@ -1,0 +1,285 @@
+using System;
+using System.Threading;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using DiskButler.Engine;
+using DiskButler.Platform;
+
+partial class DiskButler {
+    CachePlan cachePlan;
+    bool planScanning = false;
+    int planGroup = 0;
+    int openSource = -1;
+    int firstLeaf = 0;
+    const int LeafCount = 5;
+    int planPercent = 0;
+    int smashPercent = 0;
+    int smashCount = 0;
+    string planPhase = "";
+    string planTotal = "";
+    string planSummary = "";
+    string planHint = "";
+    string planNote = "";
+    string planGroupTitle = "";
+    string planPage = "";
+    string smashLabel = "";
+    long[] scanBytes = new long[5];
+    int[] scanFiles = new int[5];
+    int[] scanSkips = new int[5];
+    int completedSources = 0;
+    string manualScanText = "";
+    int manualScanPercent = 0;
+
+    void PlanText(string id, string text) {
+        Control c = this.Ctl(id);
+        if (c != null) { c.SetProp("text", text); }
+    }
+
+    void MarkPick(string id, int chosen, int count) {
+        Checkbox box = this.Ctl(id) as Checkbox;
+        if (box == null) { return; }
+        box.SetChecked(count > 0 && chosen == count);
+        box.Indeterminate.Set(chosen > 0 && chosen < count);
+        box.SetProp("disabled", planScanning || count == 0 ? "true" : "false");
+    }
+
+    void ChangeGroup(int group) {
+        if (planScanning || cachePlan == null) { return; }
+        planGroup = group;
+        openSource = -1;
+        firstLeaf = 0;
+        RenderPlan();
+    }
+
+    void PickGroup(int group, bool value) {
+        if (cachePlan == null || planScanning) { return; }
+        for (int i = 0; i < CachePlan.SourceCount(); i = i + 1) {
+            if (group == -1 || group == (i < CachePlan.BrowserCount() ? 0 : 1)) { cachePlan.SelectSource(i, value); }
+        }
+        RenderPlan();
+    }
+
+    void ToggleGroup(int group) {
+        Checkbox box = this.Ctl("GroupPick" + Convert.ToString(group)) as Checkbox;
+        if (box != null) { PickGroup(group, box.IsChecked()); }
+    }
+
+    void ToggleSource(int i) {
+        if (cachePlan == null || planScanning || i >= CachePlan.SourceCount()) { return; }
+        cachePlan.SelectSource(i, cachePlan.SelectedCount(i) != cachePlan.Count(i));
+        RenderPlan();
+    }
+
+    void OpenPlanSource(int i) {
+        if (cachePlan == null || planScanning || i >= CachePlan.SourceCount() || cachePlan.Count(i) == 0) { return; }
+        openSource = openSource == i ? -1 : i;
+        firstLeaf = 0;
+        RenderPlan();
+    }
+
+    void LeafAction(int slot, bool inspect) {
+        int row = firstLeaf + slot;
+        if (cachePlan == null || openSource < 0 || row >= cachePlan.Count(openSource)) { return; }
+        if (inspect) {
+            planNote = cachePlan.FilePath(openSource, row);
+            globalStatus = planNote;
+            this.GetApp().RequestRedraw();
+            return;
+        }
+        cachePlan.SelectFile(openSource, row, !cachePlan.Selected(openSource, row));
+        RenderPlan();
+    }
+
+    void TurnLeafPage(int delta) {
+        int start = firstLeaf + delta * LeafCount;
+        if (cachePlan == null || openSource < 0 || start < 0 || start >= cachePlan.Count(openSource)) { return; }
+        firstLeaf = start;
+        RenderPlan();
+    }
+
+    void RenderFiles() {
+        SetVisible("PlanFiles", openSource >= 0);
+        if (openSource < 0 || cachePlan == null) { return; }
+        int n = cachePlan.Count(openSource);
+        for (int slot = 0; slot < LeafCount; slot = slot + 1) {
+            string key = Convert.ToString(slot);
+            int row = firstLeaf + slot;
+            SetVisible("LeafRow" + key, row < n);
+            if (row >= n) { continue; }
+            string path = cachePlan.FilePath(openSource, row);
+            string filename = path.Substring(path.LastIndexOf(PlatformPaths.Separator()) + 1);
+            MarkPick("LeafPick" + key, cachePlan.Selected(openSource, row) ? 1 : 0, 1);
+            PlanText("LeafName" + key, filename);
+            PlanText("LeafBytes" + key, DiskScanner.FormatBytes(cachePlan.FileSize(openSource, row)));
+        }
+        SetVisible("LeafPager", n > LeafCount);
+        SetVisible("LeafPrevious", firstLeaf > 0);
+        SetVisible("LeafNext", firstLeaf + LeafCount < n);
+        planPage = Convert.ToString(firstLeaf / LeafCount + 1) + " / " + Convert.ToString((n + LeafCount - 1) / LeafCount);
+    }
+
+    void RenderPlan() {
+        if (!planScanning && cachePlan == null) { return; }
+        int n = CachePlan.SourceCount();
+        int browsers = CachePlan.BrowserCount();
+        int count = 0;
+        int selected = 0;
+        int skipped = 0;
+        long total = 0L;
+        long picked = 0L;
+        SetVisible("GroupCard1", n > browsers);
+        for (int g = 0; g < 2; g = g + 1) {
+            int start = g == 0 ? 0 : browsers;
+            int end = g == 0 ? browsers : n;
+            string key = Convert.ToString(g);
+            int files = 0;
+            int chosen = 0;
+            long size = 0L;
+            long checkedSize = 0L;
+            for (int i = start; i < end; i = i + 1) {
+                files = files + scanFiles[i];
+                size = size + scanBytes[i];
+                skipped = skipped + scanSkips[i];
+                if (!planScanning) {
+                    chosen = chosen + cachePlan.SelectedCount(i);
+                    checkedSize = checkedSize + cachePlan.SelectedBytes(i);
+                }
+            }
+            count = count + files;
+            total = total + size;
+            selected = selected + chosen;
+            picked = picked + checkedSize;
+            MarkPick("GroupPick" + key, chosen, files);
+            string groupStatus = DiskScanner.FormatBytes(checkedSize) + " / " + DiskScanner.FormatBytes(size);
+            if (planScanning) { groupStatus = completedSources < start ? "等待扫描" : ((completedSources >= end ? "已检查  " : "扫描中  ") + DiskScanner.FormatBytes(size)); }
+            PlanText("GroupInfo" + key, groupStatus);
+            SetBtnClass("GroupOpen" + key, planGroup == g);
+            PlanText("GroupOpen" + key, planGroup == g ? "当前分类" : "查看分类");
+            SetVisible("GroupOpen" + key, !planScanning);
+        }
+        planGroupTitle = planGroup == 0 ? "浏览器缓存" : "系统缩略图";
+        for (int i = 0; i < 5; i = i + 1) {
+            string key = Convert.ToString(i);
+            bool show = i < n && (planGroup == 0 ? i < browsers : i >= browsers) && (openSource == -1 || openSource == i);
+            SetVisible("SourceRow" + key, show);
+            if (!show) { continue; }
+            int chosen = planScanning ? 0 : cachePlan.SelectedCount(i);
+            MarkPick("SourcePick" + key, chosen, scanFiles[i]);
+            PlanText("SourceName" + key, CachePlan.SourceName(i));
+            string state = scanFiles[i] == 0 ? "没有符合条件的缓存" : ("已选 " + Convert.ToString(chosen) + " / " + Convert.ToString(scanFiles[i]) + " 个文件");
+            if (planScanning) { state = i < completedSources ? "已检查" : (i == completedSources ? "正在扫描…" : "等待扫描"); }
+            if (scanSkips[i] > 0) { state = state + " · 部分已跳过"; }
+            PlanText("SourceState" + key, state);
+            string amounts = DiskScanner.FormatBytes(scanBytes[i]);
+            if (!planScanning) { amounts = DiskScanner.FormatBytes(cachePlan.SelectedBytes(i)) + " / " + amounts; }
+            PlanText("SourceBytes" + key, amounts);
+            SetVisible("SourceOpen" + key, !planScanning && scanFiles[i] > 0);
+            PlanText("SourceOpen" + key, openSource == i ? "收起  −" : "展开  +");
+        }
+        RenderFiles();
+        planNote = openSource >= 0 ? "点「位置」查看文件完整路径。取消勾选的文件会保留。" : "仅列出超过 7 天的可再生缓存。清理后，网页资源或缩略图可能需要重新加载。";
+        smashCount = selected;
+        planPercent = completedSources * 100 / n;
+        SetVisible("CancelScanHome", planScanning);
+        SetVisible("ClosePlan", !planScanning && count > 0);
+        SetVisible("ClearPlan", !planScanning && count > 0);
+        SetVisible("RestorePlan", !planScanning && count > 0);
+        SetVisible("ReviewManual", !planScanning);
+        SetVisible("SmashSelected", !planScanning && selected > 0);
+        SetVisible("PickDefaults", !planScanning && selected == 0 && count > 0);
+        SetVisible("FinishEmpty", !planScanning && count == 0);
+        if (planScanning) {
+            planPhase = "只读扫描     /     已检查 " + Convert.ToString(completedSources) + " / " + Convert.ToString(n) + " 项";
+            planTotal = "已发现  " + DiskScanner.FormatBytes(total);
+            planSummary = completedSources == n ? "正在汇总扫描结果" : "正在扫描  " + CachePlan.SourceName(completedSources);
+            planHint = "正在检查旧缓存，取消扫描会保留所有文件。";
+        } else {
+            planPhase = skipped > 0 ? "扫描完成   /   部分项目已跳过" : "扫描完成   /   尚未删除文件";
+            planTotal = count == 0 ? (skipped > 0 ? "未发现可选缓存" : "没有需要清理的缓存") : "已选  " + DiskScanner.FormatBytes(picked);
+            planSummary = "共发现 " + DiskScanner.FormatBytes(total) + "    ·    已选 " + Convert.ToString(selected) + " / " + Convert.ToString(count) + " 个文件";
+            planHint = count == 0 ? "可在「更多清理项目」检查临时文件和日志。" : "展开可逐个挑选。点击粉碎会永久删除已选文件，无法恢复。";
+            smashLabel = "一键粉碎  " + DiskScanner.FormatBytes(picked);
+        }
+        this.GetApp().RequestRedraw();
+    }
+
+    void ClosePlan() {
+        if (planScanning || crushBusy) { return; }
+        cachePlan = null;
+        crushTitle = "一拳粉碎旧缓存";
+        crushNote = "保留照片、文档、下载和浏览器登录信息。";
+        crushKicker = "垃圾粉碎机   /   旧缓存扫描";
+        ShowCrushFrame(0);
+        globalStatus = "已退出清单，没有删除文件。";
+        SyncCrushControls();
+    }
+
+    void ReceiveProgress(CacheProgress p, CancellationToken token) {
+        if (!planScanning || token.IsCancellationRequested) { return; }
+        scanBytes[p.source] = p.bytes;
+        scanFiles[p.source] = p.files;
+        scanSkips[p.source] = p.skipped;
+        completedSources = p.source + (p.done ? 1 : 0);
+        planGroup = completedSources >= CachePlan.BrowserCount() && CachePlan.SourceCount() > CachePlan.BrowserCount() ? 1 : 0;
+        RenderPlan();
+    }
+
+    void StartPlan() {
+        if (activeTab != 7 || planScanning || crushBusy || cachePlan != null) { return; }
+        if (writeBusy || advisorBusy || cleanBusy || migBusy) {
+            globalStatus = "请等当前任务结束后再扫描。";
+            this.GetApp().RequestRedraw(); return;
+        }
+        crushKicker = "垃圾粉碎机   /   旧缓存扫描";
+        planScanning = true;
+        crushStop = new CancellationTokenSource();
+        CancellationToken token = crushStop.Token;
+        planGroup = 0;
+        openSource = -1;
+        firstLeaf = 0;
+        completedSources = 0;
+        scanBytes = new long[5];
+        scanFiles = new int[5];
+        scanSkips = new int[5];
+        globalStatus = "只读扫描 · 不会修改文件。";
+        SyncCrushControls();
+        RenderPlan();
+        App app = this.GetApp();
+        bool animate = crushMotion;
+        if (!Thread.Start(() => {
+            CachePlan result = CachePlan.Scan(token, (CacheProgress p) => {
+                app.Post(() => { ReceiveProgress(p, token); });
+                // 动效开启时给每个已完成项目一次可见的状态切换，容量和进度完全来自扫描回调。
+                if (animate && p.done && !token.IsCancellationRequested) { Thread.Sleep(160); }
+            });
+            app.Post(() => {
+                planScanning = false;
+                if (!token.IsCancellationRequested && activeTab == 7) {
+                    cachePlan = result;
+                    completedSources = CachePlan.SourceCount();
+                    planGroup = 0;
+                    long browserTotal = 0L;
+                    for (int i = 0; i < completedSources; i = i + 1) {
+                        scanFiles[i] = result.Count(i);
+                        scanBytes[i] = result.Bytes(i);
+                        scanSkips[i] = result.Skipped(i);
+                        if (i < CachePlan.BrowserCount()) { browserTotal = browserTotal + scanBytes[i]; }
+                    }
+                    if (browserTotal == 0L && completedSources > CachePlan.BrowserCount() && scanFiles[completedSources - 1] > 0) { planGroup = 1; }
+                    RenderPlan();
+                    globalStatus = "扫描完成 · 勾选分类、软件或具体文件，收起后保留选择。";
+                } else if (activeTab == 7) {
+                    crushTitle = "扫描已取消";
+                    crushNote = "没有删除任何文件。";
+                    globalStatus = crushNote;
+                    ShowCrushFrame(0);
+                }
+                SyncCrushControls();
+            });
+        })) {
+            planScanning = false;
+            globalStatus = "无法启动扫描，请稍后再试。";
+            SyncCrushControls();
+        }
+    }
+}

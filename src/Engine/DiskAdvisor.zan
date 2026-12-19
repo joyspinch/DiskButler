@@ -1,0 +1,290 @@
+using System;
+using Zan.Diagnostics;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+// C 盘体检分诊报告：用最直白的三分类告诉用户“哪些可以直接清、哪些建议无损转移、哪些系统锁定千万别删”
+public class AdvisorReport {
+    public long cleanSafeBytes;
+    public int cleanSafeCount;
+    public long cleanRecycleBytes;
+    public int cleanRecycleCount;
+    public long migrateBytes;
+    public int migrateCount;
+    public long keepBytes;
+    public int keepCount;
+    public List<AdvisorRowVm> items;
+    public List<CleanupItem> cleanupItems;
+    public List<MigrationCandidate> migrationCandidates;
+
+    public AdvisorReport() {
+        this.cleanSafeBytes = 0L;
+        this.cleanSafeCount = 0;
+        this.cleanRecycleBytes = 0L;
+        this.cleanRecycleCount = 0;
+        this.migrateBytes = 0L;
+        this.migrateCount = 0;
+        this.keepBytes = 0L;
+        this.keepCount = 0;
+        this.items = new List<AdvisorRowVm>();
+        this.cleanupItems = new List<CleanupItem>();
+        this.migrationCandidates = new List<MigrationCandidate>();
+    }
+}
+
+// 智能向导分诊引擎：
+// - 一次体检同时聚合：① 可直接清理的安全垃圾/临时明细（来自 CleanupEngine）② 建议无损转移到其他盘的大目录（来自 MigrationEngine）③ 常见系统核心保护目录（明确告知“勿删”）。
+// - 所有耗时盘扫都在后台线程并行完成，通过 onProgress 增量回传。
+public class DiskAdvisor {
+    public static AdvisorRowVm MakeCleanupAdvisorRow(CleanupItem it, bool isAdmin) {
+        AdvisorRowVm row = new AdvisorRowVm();
+        row.Key = "clean:" + it.id;
+        row.ActionKind = "clean";
+        row.RefId = it.id;
+        row.Name = it.name;
+        row.PathDisplay = it.targetPath != "" ? it.targetPath : (it.paths.Count > 0 ? it.paths[0] : "系统回收站");
+        row.SizeBytes = it.size;
+        row.SizeText = DiskScanner.FormatBytes(it.size);
+        row.NeedAdmin = it.needAdmin && !isAdmin;
+        if (it.moveToRecycleBin) {
+            row.VerdictBadge = "可进回收站";
+            row.ActionBtnText = "进回收站";
+            row.ReasonText = "清空前可从回收站取回 · " + it.description;
+        } else if (it.safety != SafetyLevel.Safe || it.needAdmin || it.id == "recycle-bin") {
+            row.VerdictBadge = "需确认";
+            row.ActionBtnText = "查看详情";
+            row.ReasonText = "永久删除，请先核对 · " + it.description;
+        } else {
+            row.VerdictBadge = "可直接清理";
+            row.ActionBtnText = "预览清理";
+            row.ReasonText = "永久删除旧缓存 · " + it.description;
+        }
+        return row;
+    }
+
+    public static AdvisorRowVm MakeMigrateAdvisorRow(MigrationCandidate c, string targetDriveLabel) {
+        AdvisorRowVm row = new AdvisorRowVm();
+        row.Key = "migrate:" + c.id;
+        row.ActionKind = "migrate";
+        row.RefId = c.id;
+        row.Strategy = c.strategy;
+        row.EnvKey = c.envKey;
+        row.ProcessHint = c.processHint;
+        row.Name = c.name;
+        row.PathDisplay = c.sourcePath;
+        row.SizeBytes = c.sizeBytes;
+        row.SizeText = DiskScanner.FormatBytes(c.sizeBytes);
+        string drv = targetDriveLabel != "" ? targetDriveLabel : PlatformPaths.OtherVolumeLabel();
+        row.VerdictBadge = "建议移到" + drv;
+        row.ActionBtnText = "去转移";
+        string how = c.strategy == "known_folder" ? "更新系统文件夹位置"
+            : (c.strategy == "env_var" ? ("更新 " + c.envKey + "，原软件照常用")
+            : "原位置保留链接");
+        row.ReasonText = "" + how + " · " + c.note;
+        return row;
+    }
+
+    // 未指定目标时的说法：Windows 习惯说 D 盘，macOS / Linux 没有盘符
+    private static string DefaultTargetLabel() {
+        #if WINDOWS
+        return "D盘";
+        #else
+        return PlatformPaths.OtherVolumeLabel();
+        #endif
+    }
+
+    public static AdvisorRowVm MakeProtectedAdvisorRow(string key, string name, string path, long sizeBytes, string reason) {
+        AdvisorRowVm row = new AdvisorRowVm();
+        row.Key = "keep:" + key;
+        row.ActionKind = "keep";
+        row.RefId = key;
+        row.Name = name;
+        row.PathDisplay = path;
+        row.SizeBytes = sizeBytes;
+        row.SizeText = sizeBytes > 0L ? DiskScanner.FormatBytes(sizeBytes) : "系统保护";
+        row.VerdictBadge = "系统锁定勿删";
+        row.ActionBtnText = "查看说明";
+        row.ReasonText = reason;
+        return row;
+    }
+
+    // 毫秒级构建未扫描时的初始清单（让首屏打开立即可读，不白屏）
+    public static List<AdvisorRowVm> BuildInitialPreview(string targetDriveLabel) {
+        List<AdvisorRowVm> list = new List<AdvisorRowVm>();
+        string drv = targetDriveLabel != "" ? targetDriveLabel : DiskAdvisor.DefaultTargetLabel();
+
+        // 列出最典型的可搬家目录（不递归算大小，毫秒返回）
+        List<MigrationCandidate> cands = MigrationEngine.DiscoverCandidatesMetadata();
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            MigrationCandidate c = cands[i];
+            if (!c.exists || c.alreadyMigrated) { continue; }
+            AdvisorRowVm row = DiskAdvisor.MakeMigrateAdvisorRow(c, drv);
+            row.SizeText = "待体检";
+            list.Add(row);
+        }
+
+        // 列出最典型的可安全清理规则前几项预览
+        List<CleanupRuleDef> defs = CleanupEngine.BuildWhitelist();
+        int cap = defs.Count < 8 ? defs.Count : 8;
+        bool isAdmin = Privileges.IsAdmin();
+        for (int i = 0; i < cap; i = i + 1) {
+            CleanupRuleDef d = defs[i];
+            AdvisorRowVm row = new AdvisorRowVm();
+            row.Key = "clean:" + d.id;
+            row.ActionKind = "clean";
+            row.RefId = d.id;
+            row.Name = d.name;
+            row.PathDisplay = d.paths.Count > 0 ? d.paths[0] : ("系统" + PlatformPaths.TrashName());
+            row.SizeBytes = 0L;
+            row.SizeText = "待体检";
+            row.NeedAdmin = d.needAdmin && !isAdmin;
+            row.VerdictBadge = d.moveToRecycleBin ? "可进回收站" : (d.safety == SafetyLevel.Safe && !d.needAdmin ? "可直接清理" : "需确认");
+            row.ActionBtnText = d.moveToRecycleBin ? "进回收站" : "去清理";
+            row.ReasonText = d.description;
+            list.Add(row);
+        }
+
+        DiskAdvisor.AppendProtectedSystemReminders(list, false);
+        return list;
+    }
+
+    // 执行一键综合体检：同时并行扫描「可清理」+「建议转移」+「系统关键大文件提醒」
+    public static AdvisorReport RunFullCheckup(
+        string targetDriveLabel,
+        CancellationToken token,
+        Action<string> onPhase) {
+        AdvisorReport rep = new AdvisorReport();
+        string drv = targetDriveLabel != "" ? targetDriveLabel : DiskAdvisor.DefaultTargetLabel();
+        bool isAdmin = Privileges.IsAdmin();
+
+        if (onPhase != null) { onPhase("第 1/2 步：正在并行扫描可安全清理的垃圾与临时目录明细..."); }
+        List<CleanupItem> cleaned = CleanupEngine.ScanCandidatesStreaming(token, null);
+        rep.cleanupItems = cleaned;
+        if (token != null && token.IsCancellationRequested) { return rep; }
+
+        if (onPhase != null) { onPhase("第 2/2 步：正在统计可搬家目录（聊天记录、开发工具链、AI 模型等）的体积..."); }
+        List<MigrationCandidate> cands = MigrationEngine.DiscoverCandidatesMetadata();
+        MigrationEngine.MeasureCandidatesParallel(cands, token, null);
+        rep.migrationCandidates = cands;
+        if (token != null && token.IsCancellationRequested) { return rep; }
+
+        // 1. 汇总「可直接清理 / 可进回收站」（过滤 0 字节空项，让列表干净直白）
+        for (int i = 0; i < cleaned.Count; i = i + 1) {
+            CleanupItem it = cleaned[i];
+            if (it.size <= 0L && it.fileCount <= 0) { continue; }
+            AdvisorRowVm row = DiskAdvisor.MakeCleanupAdvisorRow(it, isAdmin);
+            rep.items.Add(row);
+            if (it.moveToRecycleBin) {
+                rep.cleanRecycleCount = rep.cleanRecycleCount + 1;
+                rep.cleanRecycleBytes = rep.cleanRecycleBytes + it.size;
+            } else {
+                if (row.VerdictBadge != "可直接清理") { continue; }
+                rep.cleanSafeCount = rep.cleanSafeCount + 1;
+                rep.cleanSafeBytes = rep.cleanSafeBytes + it.size;
+            }
+        }
+
+        // 2. 汇总「建议转移到其他盘」（存在、尚未迁移、且实际有占用的目录）
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            MigrationCandidate c = cands[i];
+            if (!c.exists || c.alreadyMigrated) { continue; }
+            if (c.sizeBytes < 1048576L) { continue; } // < 1MB 无需折腾搬家
+            AdvisorRowVm row = DiskAdvisor.MakeMigrateAdvisorRow(c, drv);
+            rep.items.Add(row);
+            rep.migrateCount = rep.migrateCount + 1;
+            rep.migrateBytes = rep.migrateBytes + c.sizeBytes;
+        }
+
+        // 3. 汇总系统锁定提醒项（休眠文件 / 页面文件 / 系统核心），明确让用户知道为什么不能删
+        int beforeKeep = rep.items.Count;
+        DiskAdvisor.AppendProtectedSystemReminders(rep.items, true);
+        for (int i = beforeKeep; i < rep.items.Count; i = i + 1) {
+            rep.keepCount = rep.keepCount + 1;
+            rep.keepBytes = rep.keepBytes + rep.items[i].SizeBytes;
+        }
+
+        // 4. 按体积降序排列（占用最大的排最前面，一眼看到最值当释放的大头）
+        DiskAdvisor.SortBySizeDesc(rep.items);
+        return rep;
+    }
+
+    private static void AppendProtectedSystemReminders(List<AdvisorRowVm> list, bool measureFiles) {
+        #if WINDOWS
+        if (File.Exists("C:\\hiberfil.sys")) {
+            long sz = measureFiles ? PlatformFs.GetAllocatedFileSize("C:\\hiberfil.sys", File.GetSize64("C:\\hiberfil.sys")) : 0L;
+            list.Add(DiskAdvisor.MakeProtectedAdvisorRow(
+                "sys-hiberfil",
+                "系统休眠文件 (hiberfil.sys)",
+                "C:\\hiberfil.sys",
+                sz,
+                "不要手动删除！如需释放空间，请到「一键清理」点击「切换休眠开关」安全关闭。"));
+        }
+        if (File.Exists("C:\\pagefile.sys")) {
+            long sz = measureFiles ? PlatformFs.GetAllocatedFileSize("C:\\pagefile.sys", File.GetSize64("C:\\pagefile.sys")) : 0L;
+            list.Add(DiskAdvisor.MakeProtectedAdvisorRow(
+                "sys-pagefile",
+                "系统虚拟内存 (pagefile.sys)",
+                "C:\\pagefile.sys",
+                sz,
+                "Windows 正在使用的虚拟内存，禁止手动删除，建议保持「系统自动管理」。"));
+        }
+        if (Directory.Exists("C:\\Windows\\WinSxS")) {
+            list.Add(DiskAdvisor.MakeProtectedAdvisorRow(
+                "sys-winsxs",
+                "Windows 系统组件库 (WinSxS)",
+                "C:\\Windows\\WinSxS",
+                0L,
+                "系统核心组件库，严禁直接删除文件夹！如需瘦身请到「一键清理」点 DISM 清理。"));
+        }
+        #elif MACOS
+        if (Directory.Exists("/private/var/vm")) {
+            list.Add(DiskAdvisor.MakeProtectedAdvisorRow(
+                "sys-vm",
+                "系统交换与休眠镜像",
+                "/private/var/vm",
+                0L,
+                "macOS 自动管理的交换文件与休眠镜像，禁止手动删除；空间紧张时重启即可回收。"));
+        }
+        #else
+        if (File.Exists("/swapfile")) {
+            long sz = measureFiles ? File.GetSize64("/swapfile") : 0L;
+            list.Add(DiskAdvisor.MakeProtectedAdvisorRow(
+                "sys-swapfile",
+                "Linux 交换文件 (swapfile)",
+                "/swapfile",
+                sz,
+                "系统正在使用的交换空间，禁止手动删除；大小由系统或管理员配置。"));
+        }
+        if (Directory.Exists("/var/log/journal")) {
+            list.Add(DiskAdvisor.MakeProtectedAdvisorRow(
+                "sys-journal",
+                "系统日志 (systemd-journal)",
+                "/var/log/journal",
+                0L,
+                "系统与服务的历史日志，不要手动删除文件；需要收缩时由管理员执行 journalctl --vacuum-size=200M。"));
+        }
+        #endif
+    }
+
+    public static void SortBySizeDesc(List<AdvisorRowVm> items) {
+        int n = items.Count;
+        for (int i = 0; i < n; i = i + 1) {
+            int best = i;
+            for (int j = i + 1; j < n; j = j + 1) {
+                if (items[j].SizeBytes > items[best].SizeBytes) {
+                    best = j;
+                }
+            }
+            if (best != i) {
+                AdvisorRowVm tmp = items[i];
+                items[i] = items[best];
+                items[best] = tmp;
+            }
+        }
+    }
+}

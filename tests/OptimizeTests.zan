@@ -1,0 +1,73 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Desktop.Management;
+using DiskButler.Platform;
+using DiskButler.Engine;
+using DiskButler.Models;
+
+// 仅在显式指定、全新的隔离目录中运行，避免调用者意外清理真实用户缓存。
+class OptimizeTests {
+    static void Main() {
+        #if WINDOWS
+        string home = Interop.EnvVar("LOCALAPPDATA");
+        string browser = home + "\\Google\\Chrome\\User Data\\Default\\Cache\\Cache_Data";
+        #else
+        string home = PlatformPaths.HomeDir();
+        #if MACOS
+        string browser = home + "/Library/Caches/Google/Chrome/Default/Cache/Cache_Data";
+        #else
+        string browser = home + "/.cache/google-chrome/Default/Cache/Cache_Data";
+        #endif
+        #endif
+        if (home != Environment.GetEnvironmentVariable("DISKBUTLER_EMPTY_TEST_HOME") || !PlatformFs.PlainPath(home)
+            || !home.EndsWith("diskbutler-optimize-fixture") || PlatformFs.GetFileAttrs(home) != -1) { Environment.Exit(2); return; }
+        Directory.CreateDirectoryRecursive(browser);
+        string old = PlatformPaths.Combine(browser, "f_017fab");
+        string recent = PlatformPaths.Combine(browser, "f_012345");
+        string docs = PlatformPaths.Combine(browser, "notes.txt");
+        string nested = PlatformPaths.Combine(browser, "other");
+        Directory.CreateDirectoryRecursive(nested);
+        string untouched = PlatformPaths.Combine(nested, "f_754233");
+        long t = PlatformFs.CurrentFileTimeTicks() - 9L * CleanupEngine.ONE_DAY_FILETIME_TICKS;
+        File.WriteAllText(recent, "new");
+        File.WriteAllText(old, "old"); PlatformFs.SetFileLastWriteTicks(old, t);
+        File.WriteAllText(docs, "personal"); PlatformFs.SetFileLastWriteTicks(docs, t);
+        File.WriteAllText(untouched, "keep"); PlatformFs.SetFileLastWriteTicks(untouched, t);
+        CancellationTokenSource stop = new CancellationTokenSource(); stop.Cancel();
+        CachePlan cancelled = CachePlan.Scan(stop.Token, null);
+        CancellationTokenSource go = new CancellationTokenSource();
+        if (cancelled.Apply(go.Token, null).deletedFiles != 0 || !File.Exists(old)) { Environment.Exit(3); return; }
+        Console.WriteLine("PASS cancelled scan cannot be applied");
+        string kept = PlatformPaths.Combine(browser, "f_0a1234");
+        string changed = PlatformPaths.Combine(browser, "f_0b1234");
+        string added = PlatformPaths.Combine(browser, "f_0c1234");
+        File.WriteAllText(kept, "kept"); PlatformFs.SetFileLastWriteTicks(kept, t);
+        File.WriteAllText(changed, "safe"); PlatformFs.SetFileLastWriteTicks(changed, t);
+        int[] updates = new int[1];
+        CachePlan plan = CachePlan.Scan(go.Token, (CacheProgress p) => {
+            if (p.done) { updates[0] = updates[0] + 1; }
+        });
+        if (updates[0] != CachePlan.SourceCount() || plan.Count(0) != 3 || plan.Bytes(0) != 11L
+            || !File.Exists(old) || !File.Exists(kept) || !File.Exists(changed)) { Environment.Exit(4); return; }
+        Console.WriteLine("PASS read-only scan, progress and totals");
+        plan.SelectSource(0, false);
+        if (plan.SelectedBytes(0) != 0L || plan.SelectedCount(0) != 0) { Environment.Exit(5); return; }
+        plan.SelectSource(0, true);
+        for (int i = 0; i < plan.Count(0); i = i + 1) {
+            if (plan.FilePath(0, i) == kept) { plan.SelectFile(0, i, false); }
+        }
+        if (plan.SelectedBytes(0) != 7L || plan.SelectedCount(0) != 2) { Environment.Exit(6); return; }
+        Console.WriteLine("PASS source and leaf selection");
+        File.WriteAllText(changed, "edit");
+        File.WriteAllText(added, "new"); PlatformFs.SetFileLastWriteTicks(added, t);
+        CleanupReport rep = plan.Apply(go.Token, null);
+        if (rep.deletedFiles != 1 || rep.freedBytes != 3L || rep.skippedFiles != 1 || File.Exists(old)) { Environment.Exit(7); return; }
+        if (!File.Exists(recent) || !File.Exists(docs) || !File.Exists(untouched) || !File.Exists(kept)
+            || !File.Exists(changed) || !File.Exists(added)) { Environment.Exit(8); return; }
+        Console.WriteLine("PASS changed, added, excluded, recent, personal and nested files retained");
+        if (plan.Apply(go.Token, null).deletedFiles != 0) { Environment.Exit(9); return; }
+        if (CachePlan.Scan(go.Token, null).Apply(stop.Token, null).deletedFiles != 0 || !File.Exists(kept)) { Environment.Exit(10); return; }
+        Console.WriteLine("PASS single-use approval and cancellation before delete");
+    }
+}

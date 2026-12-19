@@ -1,0 +1,228 @@
+using System;
+using System.IO;
+
+namespace DiskButler.Platform;
+
+// 三平台共用的路径与环境位置：分隔符、主目录、应用数据目录、默认卷。
+// 引擎与界面只通过这里取路径，不再出现盘符、"C:\"、LOCALAPPDATA 之类的单平台假设。
+public class PlatformPaths {
+    public static bool IsWindowsHost() {
+        #if WINDOWS
+        return true;
+        #else
+        return false;
+        #endif
+    }
+
+    public static string OsName() {
+        #if WINDOWS
+        return "Windows";
+        #elif MACOS
+        return "macOS";
+        #else
+        return "Linux";
+        #endif
+    }
+
+    // 原生路径分隔符（Windows 反斜杠，macOS / Linux 正斜杠）
+    public static string Separator() {
+        #if WINDOWS
+        return "\\";
+        #else
+        return "/";
+        #endif
+    }
+
+    // 把混合分隔符的路径统一成当前平台的原生写法。
+    // macOS / Linux 上反斜杠是合法文件名字符，原样保留。
+    public static string Native(string path) {
+        if (path == null) { return ""; }
+        #if WINDOWS
+        return path.Replace("/", "\\");
+        #else
+        return path;
+        #endif
+    }
+
+    // 去掉末尾分隔符；卷根（"C:\" 与 "/"）保持原样
+    public static string TrimDir(string dir) {
+        if (dir == null) { return ""; }
+        string s = dir;
+        while (s.Length > 1 && s.EndsWith(PlatformPaths.Separator()) && !PlatformPaths.IsRoot(s)) {
+            s = s.Substring(0, s.Length - 1);
+        }
+        return s;
+    }
+
+    // 是否卷根：Windows 形如 "C:\"，macOS / Linux 为 "/"
+    public static bool IsRoot(string path) {
+        if (path == null) { return false; }
+        #if WINDOWS
+        string s = path.Replace("/", "\\");
+        return s == "\\" || (s.Length == 3 && s[1] == ':' && s[2] == '\\');
+        #else
+        return path == "/";
+        #endif
+    }
+
+    // 拼接路径段；已以分隔符衔接时不重复添加
+    public static string Combine(string head, string tail) {
+        if (head == null) { head = ""; }
+        if (tail == null) { tail = ""; }
+        if (head == "") { return tail; }
+        if (tail == "") { return head; }
+        string sep = PlatformPaths.Separator();
+        if (head.EndsWith(sep) || tail.StartsWith(sep)) { return head + tail; }
+        return head + sep + tail;
+    }
+
+    // 以分隔符结尾的“前缀”形式，便于直接拼子路径
+    public static string Prefix(string dir) {
+        if (dir == null) { return ""; }
+        string sep = PlatformPaths.Separator();
+        if (dir.EndsWith(sep)) { return dir; }
+        return dir + sep;
+    }
+
+    // 相对路径补成绝对路径（以当前工作目录为基准）
+    public static string ToAbsolute(string path) {
+        if (path == null) { return ""; }
+        if (path == "" || PlatformPaths.IsRoot(path)) { return path; }
+        bool rooted = false;
+        #if WINDOWS
+        string s = path.Replace("/", "\\");
+        rooted = (s.Length >= 2 && s[1] == ':' && (s.Length == 2 || s[2] == '\\')) || s.StartsWith("\\\\");
+        if (rooted) { return s; }
+        #else
+        rooted = path.StartsWith("/");
+        if (rooted) { return path; }
+        #endif
+        string cwd = Directory.GetCurrentDirectory();
+        if (cwd == "") { return path; }
+        return PlatformPaths.Combine(cwd, path);
+    }
+
+    public static string HomeDir() {
+        #if WINDOWS
+        string home = Interop.EnvVar("USERPROFILE");
+        if (home == null || home == "") { home = Environment.ExeDir(); }
+        return home;
+        #else
+        string home = Environment.GetEnvironmentVariable("HOME");
+        if (home == null || home == "") { home = Directory.GetCurrentDirectory(); }
+        return home;
+        #endif
+    }
+
+    // 应用数据目录（扫描缓存、界面偏好、自定义规则）
+    public static string AppDataDir() {
+        #if WINDOWS
+        string local = Interop.EnvVar("LOCALAPPDATA");
+        if (local == null || local == "") { local = Environment.ExeDir(); }
+        string dir = local + "\\DiskButler";
+        #elif MACOS
+        string dir = PlatformPaths.HomeDir() + "/Library/Application Support/DiskButler";
+        #else
+        string baseDir = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+        if (baseDir == null || baseDir == "") { baseDir = PlatformPaths.HomeDir() + "/.cache"; }
+        string dir = baseDir + "/DiskButler";
+        #endif
+        if (!Directory.Exists(dir)) {
+            Directory.CreateDirectoryRecursive(dir);
+        }
+        return dir;
+    }
+
+    // 默认扫描的卷：Windows 系统盘，macOS / Linux 根文件系统
+    public static string DefaultScanRoot() {
+        #if WINDOWS
+        string root = PlatformFs.NormalizeVolumeRoot(Interop.EnvVar("SystemDrive"));
+        return root == "" ? "C:\\" : root;
+        #else
+        return "/";
+        #endif
+    }
+
+    // 是否系统卷：Windows 的 C 盘；macOS / Linux 的根卷（macOS 的用户数据卷算在系统卷里）
+    public static bool IsSystemVolume(string root) {
+        string norm = PlatformFs.NormalizeVolumeRoot(root);
+        if (norm == "") { return false; }
+        #if WINDOWS
+        return norm == PlatformPaths.DefaultScanRoot();
+        #elif MACOS
+        return norm == "/" || norm == "/System/Volumes/Data";
+        #else
+        return norm == "/";
+        #endif
+    }
+
+    // 卷的显示名：Windows 为 "C盘"；macOS / Linux 根卷为 "系统卷"，其余卷直接用挂载点
+    public static string VolumeName(string root) {
+        #if WINDOWS
+        string r = PlatformFs.NormalizeVolumeRoot(root);
+        if (r == "") { return root == null ? "" : root; }
+        return r.Substring(0, 1).ToUpper() + "盘";
+        #else
+        if (root == null) { return ""; }
+        if (root == "/" || root == "") { return "系统卷"; }
+        return root;
+        #endif
+    }
+
+    // “另一个卷”的口语说法：Windows 用户习惯说“盘”，macOS / Linux 没有盘符概念，说“卷”
+    public static string OtherVolumeLabel() {
+        #if WINDOWS
+        return "其他盘";
+        #else
+        return "其他卷";
+        #endif
+    }
+
+    // “磁盘 / 卷”这个名词本身
+    public static string VolumeWord() {
+        #if WINDOWS
+        return "磁盘";
+        #else
+        return "卷";
+        #endif
+    }
+
+    // 目录链接在本平台的叫法（搬家后原位置留下的那个链接）
+    public static string LinkName() {
+        #if WINDOWS
+        return "NTFS 联接点 (Junction)";
+        #else
+        return "符号链接 (Symbolic Link)";
+        #endif
+    }
+
+    public static string TrashName() {
+        #if MACOS
+        return "废纸篓";
+        #else
+        return "回收站";
+        #endif
+    }
+
+    // 把卷根变成可做文件名的缓存键（"C:\" -> "C"，"/" -> "root"，"/mnt/d" -> "mnt_d"）
+    public static string CacheKeyFor(string root) {
+        if (root == null) { root = ""; }
+        #if WINDOWS
+        string r = PlatformFs.NormalizeVolumeRoot(root);
+        if (r.Length >= 1) { return r.Substring(0, 1).ToUpper(); }
+        return "X";
+        #else
+        string key = "";
+        for (int i = 0; i < root.Length && key.Length < 48; i = i + 1) {
+            int c = root[i] & 255;
+            if (c == 47) {
+                key = key + "_";
+            } else if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46) {
+                key = key + root.Substring(i, 1);
+            }
+        }
+        if (key == "") { key = "root"; }
+        return key;
+        #endif
+    }
+}

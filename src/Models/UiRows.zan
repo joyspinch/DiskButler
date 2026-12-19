@@ -1,0 +1,265 @@
+using System;
+
+namespace DiskButler.Models;
+
+// 磁盘选择卡片行（页面 1 顶部点选磁盘，无需手输盘符）
+public class DriveCardVm {
+    public string DriveRoot;
+    public string Title;
+    public string FreeText;
+    public int UsagePct;
+    public string ButtonText;
+
+    public DriveCardVm() {
+        this.DriveRoot = "";
+        this.Title = "";
+        this.FreeText = "";
+        this.UsagePct = 0;
+        this.ButtonText = "选择";
+    }
+}
+
+// 目标迁移磁盘卡片（页面 3 目标盘点选，自动生成目标目录）
+public class TargetDriveVm {
+    public string DriveRoot;
+    public string Title;
+    public string FreeText;
+    public string ButtonText;
+
+    public TargetDriveVm() {
+        this.DriveRoot = "";
+        this.Title = "";
+        this.FreeText = "";
+        this.ButtonText = "选为目标盘";
+    }
+}
+
+// 磁盘目录子项行（辅助树图快速选中与下钻）
+public class DirEntryVm {
+    public string Path;
+    public string Name;
+    public string SizeText;
+    public string Badge;
+    public string Friendly;
+    public bool IsDir;
+
+    public DirEntryVm() {
+        this.Path = "";
+        this.Name = "";
+        this.SizeText = "";
+        this.Badge = "";
+        this.Friendly = "";
+        this.IsDir = false;
+    }
+}
+
+// 清理列表行视图模型
+public class CleanupRowVm {
+    public string Id;
+    public string Name;
+    public string Group;
+    public string PathDisplay;
+    public string SizeText;
+    public long SizeBytes;
+    public int FileCount;
+    public string RuleNote;
+    public string SafetyText;
+    public string TagClass;
+    public bool NeedAdmin;
+    public bool Selected;
+
+    public CleanupRowVm() {
+        this.Id = "";
+        this.Name = "";
+        this.Group = "";
+        this.PathDisplay = "";
+        this.SizeText = "";
+        this.SizeBytes = 0L;
+        this.FileCount = 0;
+        this.RuleNote = "";
+        this.SafetyText = "";
+        this.TagClass = "small round";
+        this.NeedAdmin = false;
+        this.Selected = false;
+    }
+}
+
+// 推荐迁移目标行视图模型
+public class CandidateRowVm {
+    public string Id;
+    public string Name;
+    public string SourcePath;
+    public string Strategy;
+    public string StrategyLabel;
+    public string TagClass;
+    public string EnvKey;
+    public string ProcessHint;
+    public string SizeText;
+    public long SizeBytes;
+    public string StatusText;
+    public string Note;
+
+    public CandidateRowVm() {
+        this.Id = "";
+        this.Name = "";
+        this.SourcePath = "";
+        this.Strategy = "junction";
+        this.StrategyLabel = "";
+        this.TagClass = "small round info";
+        this.EnvKey = "";
+        this.ProcessHint = "";
+        this.SizeText = "";
+        this.SizeBytes = 0L;
+        this.StatusText = "";
+        this.Note = "";
+    }
+}
+
+// 迁移台账行视图模型
+public class LedgerRowVm {
+    public string Id;
+    public string Name;
+    public string RouteText;
+    public string StrategyText;
+    public string SizeText;
+    public string HealthText;
+    public string TagClass;
+
+    public LedgerRowVm() {
+        this.Id = "";
+        this.Name = "";
+        this.RouteText = "";
+        this.StrategyText = "";
+        this.SizeText = "";
+        this.HealthText = "";
+        this.TagClass = "small round success";
+    }
+}
+
+// 启动项行视图模型
+public class StartupRowVm {
+    public string Id;
+    public string Name;
+    public string SourceText;
+    public string Command;
+    public string AdviceBadge;
+    public string TagClass;
+    public string AdviceReason;
+    public string StateText;
+    public string ToggleBtnText;
+    public bool Enabled;
+    public bool CanToggle;
+    public bool CanDelete;
+
+    public StartupRowVm() {
+        this.Id = "";
+        this.Name = "";
+        this.SourceText = "";
+        this.Command = "";
+        this.AdviceBadge = "";
+        this.TagClass = "small round";
+        this.AdviceReason = "";
+        this.StateText = "";
+        this.ToggleBtnText = "暂停";
+        this.Enabled = true;
+        this.CanToggle = true;
+        this.CanDelete = true;
+    }
+}
+
+// 进程内存行视图模型
+public class MemoryRowVm {
+    public string Name;
+    public string Friendly;
+    public string KindText;
+    public string Instances;
+    public int InstanceCount;
+    public string MemoryText;
+    public long MemoryBytes;
+
+    public MemoryRowVm() {
+        this.Name = "";
+        this.Friendly = "";
+        this.KindText = "";
+        this.Instances = "";
+        this.InstanceCount = 0;
+        this.MemoryText = "";
+        this.MemoryBytes = 0L;
+    }
+}
+
+// 面包屑路径项（磁盘透视顶部逐级点击返回）
+public class BreadcrumbVm {
+    public int Depth;
+    public string Label;
+
+    public BreadcrumbVm() {
+        this.Depth = 0;
+        this.Label = "";
+    }
+}
+
+// 大文件专清行视图模型
+public class LargeFileRowVm {
+    public long ModifiedSeconds;
+    public string Path;
+    public string Name;
+    public string Category;
+    public string AdviceText;
+    public string BadgeText;
+    public string TagClass;
+    public string SizeText;
+    public long SizeBytes;
+    public int AgeDays;
+    public bool Protected;
+    public bool Selected;
+
+    public LargeFileRowVm() {
+        this.Path = "";
+        this.Name = "";
+        this.Category = "other";
+        this.AdviceText = "";
+        this.BadgeText = "";
+        this.TagClass = "small round";
+        this.SizeText = "";
+        this.SizeBytes = 0L;
+        this.AgeDays = 0;
+        this.Protected = false;
+        this.Selected = false;
+    }
+}
+
+// 智能向导统一分诊行视图模型（把「可直接清理」「建议无损转移」「请勿删除」汇总在一张表里）
+public class AdvisorRowVm {
+    public string Key;
+    public string ActionKind;     // "clean" | "migrate" | "keep"
+    public string VerdictBadge;   // "可直接清理" | "可进回收站" | "建议转移到D盘" | "系统锁定勿删"
+    public string Name;
+    public string PathDisplay;
+    public string ReasonText;
+    public string SizeText;
+    public long SizeBytes;
+    public string ActionBtnText;  // "立即清理" | "一键转移" | "查看说明"
+    public string RefId;          // 清理规则 id 或 搬家候选 id
+    public string Strategy;       // 搬家策略（known_folder / env_var / junction）
+    public string EnvKey;         // 搬家环境变量或 knownFolder key
+    public string ProcessHint;    // 关联软件进程提示（迁移前检测是否退出）
+    public bool NeedAdmin;
+
+    public AdvisorRowVm() {
+        this.Key = "";
+        this.ActionKind = "keep";
+        this.VerdictBadge = "";
+        this.Name = "";
+        this.PathDisplay = "";
+        this.ReasonText = "";
+        this.SizeText = "";
+        this.SizeBytes = 0L;
+        this.ActionBtnText = "";
+        this.RefId = "";
+        this.Strategy = "";
+        this.EnvKey = "";
+        this.ProcessHint = "";
+        this.NeedAdmin = false;
+    }
+}

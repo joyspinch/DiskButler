@@ -1,0 +1,475 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Desktop.Management;
+using System.Runtime.InteropServices;
+using System.Threading;
+using DiskButler.Models;
+using DiskButler.Engine;
+using DiskButler.Platform;
+
+// 平台层测试：三个系统共用一套断言（文件属性 / 目录枚举 / 子树统计 / 链接 / 回收站 / 卷），
+// 进程关闭与占用检测只在 Linux 上跑（Windows 由 EngineTests 覆盖，macOS 不提供自动关闭）。
+// 纪律：绝不清空用户的回收站——只核对并删除本测试自己放进去的那一个条目。
+class PlatformTests {
+    static int failures = 0;
+
+    static void Assert(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            PlatformTests.failures = PlatformTests.failures + 1;
+        } else {
+            Console.WriteLine("PASS: " + msg);
+        }
+    }
+
+    static bool Contains(List<string> list, string value) {
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == value) { return true; }
+        }
+        return false;
+    }
+
+    static int IndexOf(List<string> list, string value) {
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i] == value) { return i; }
+        }
+        return -1;
+    }
+
+    #if !WINDOWS
+    [DllImport("crt", EntryPoint = "mkfifo")]
+    static extern int MakeFifo(string path, int mode);
+
+    [DllImport("crt", EntryPoint = "chmod")]
+    static extern int Chmod(string path, int mode);
+    #endif
+
+    #if LINUX
+    [DllImport("crt", EntryPoint = "stat")]
+    static extern int Stat(string path, nint buf);
+
+    // 文件权限位（低 12 位）。musl 的 struct stat 与平台层用的是同一套 64 位布局：st_mode 在第 24 字节
+    static int FileModeBits(string path) {
+        nint buf = NativeMemory.Alloc(256);
+        try {
+            if (PlatformTests.Stat(path, buf) != 0) { return -1; }
+            return new Span<int>(buf + 24, 1)[0] & 0xFFF;
+        } finally {
+            NativeMemory.Free(buf);
+        }
+    }
+    #endif
+
+    static void Main() {
+        Console.WriteLine("PlatformTests on " + PlatformPaths.OsName());
+        string scratch = PlatformPaths.Combine(Path.GetTempPath(), "DiskButlerPlatformTests-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()));
+        if (PlatformFs.GetFileAttrs(scratch) != -1) { Environment.Exit(2); return; }
+        string sub = PlatformPaths.Combine(scratch, "sub");
+        Directory.CreateDirectoryRecursive(sub);
+        string a = PlatformPaths.Combine(scratch, "a.bin");
+        string small = PlatformPaths.Combine(sub, "small.txt");
+        File.WriteAllText(a, "0123456789ABCDEF");
+        File.WriteAllText(small, "12345");
+
+        // 1. 路径与环境位置
+        string home = PlatformPaths.HomeDir();
+        PlatformTests.Assert(home != "" && Directory.Exists(home), "HomeDir exists (" + home + ")");
+        string appData = PlatformPaths.AppDataDir();
+        PlatformTests.Assert(Directory.Exists(appData), "AppDataDir exists (" + appData + ")");
+        PlatformTests.Assert(PlatformPaths.CacheKeyFor(PlatformPaths.DefaultScanRoot()) == "root"
+            || PlatformPaths.CacheKeyFor("C:\\") == "C", "CacheKeyFor root volume");
+        PlatformTests.Assert(PlatformPaths.Combine("/x", "y").EndsWith("y") && !PlatformPaths.Combine("/x", "y").EndsWith(PlatformPaths.Separator()),
+            "Combine joins without trailing separator");
+
+        // 2. 卷
+        List<string> volumes = PlatformFs.ListVolumes();
+        bool allFixed = volumes.Count >= 1;
+        bool allNamed = true;
+        for (int i = 0; i < volumes.Count; i = i + 1) {
+            if (!PlatformFs.IsFixedVolume(volumes[i])) { allFixed = false; }
+            if (PlatformFs.GetFileSystemName(volumes[i]) == "") { allNamed = false; }
+        }
+        PlatformTests.Assert(allFixed, "ListVolumes returns only fixed volumes (" + Convert.ToString(volumes.Count) + ")");
+        PlatformTests.Assert(allNamed, "GetFileSystemName resolves for every volume");
+        DiskUsage usage = PlatformFs.VolumeUsage(PlatformPaths.DefaultScanRoot());
+        PlatformTests.Assert(usage.totalBytes > 0L && usage.availBytes > 0L,
+            "VolumeUsage reports capacity (" + DiskScanner.FormatBytes(usage.totalBytes) + ")");
+
+        // 3. 文件属性与目录枚举
+        int fa = PlatformFs.GetFileAttrs(a);
+        int da = PlatformFs.GetFileAttrs(scratch);
+        PlatformTests.Assert(fa != -1 && (fa & PlatformFs.FILE_ATTR_DIRECTORY) == 0, "GetFileAttrs: regular file");
+        PlatformTests.Assert(da != -1 && (da & PlatformFs.FILE_ATTR_DIRECTORY) != 0, "GetFileAttrs: directory");
+        PlatformTests.Assert(PlatformFs.GetFileAttrs(PlatformPaths.Combine(scratch, "missing.bin")) == -1, "GetFileAttrs: missing returns -1");
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        PlatformFs.FastListDir(scratch, names, sizes, attrs, ticks);
+        int ia = PlatformTests.IndexOf(names, "a.bin");
+        int isub = PlatformTests.IndexOf(names, "sub");
+        PlatformTests.Assert(ia >= 0 && sizes[ia] == 16L && ticks[ia] > 0L, "FastListDir: name, exact size, write time");
+        PlatformTests.Assert(isub >= 0 && (attrs[isub] & PlatformFs.FILE_ATTR_DIRECTORY) != 0, "FastListDir: subdirectory flagged");
+        PlatformTests.Assert(names.Count == 2, "FastListDir: no dot entries, exactly 2 entries");
+
+        // 4. 子树统计（串行 / 并行 / 按时间截止）
+        long[] bf = new long[2];
+        PlatformFs.FastMeasureSubtree(scratch, 0L, null, bf);
+        PlatformTests.Assert(bf[0] == 21L && bf[1] == 2L, "FastMeasureSubtree sums exact bytes (21) and files (2)");
+        PlatformFs.FastMeasureSubtreeParallel(scratch, 0L, 4, null, bf);
+        PlatformTests.Assert(bf[0] == 21L && bf[1] == 2L, "FastMeasureSubtreeParallel matches serial result");
+        PlatformTests.Assert(PlatformFs.GetAllocatedFileSize(a, 16L) == 16L, "GetAllocatedFileSize never inflates a normal file");
+        long now = PlatformFs.CurrentFileTimeTicks();
+        // cutoffTicks 的语义是“只统计早于该时间写入的文件”（供“清理 N 天前的临时文件”使用）
+        PlatformTests.Assert(PlatformFs.SetFileLastWriteTicks(a, now - 3L * 864000000000L), "SetFileLastWriteTicks backdates 3 days");
+        PlatformFs.FastMeasureSubtree(scratch, now - 1L * 864000000000L, null, bf);
+        PlatformTests.Assert(bf[0] == 16L && bf[1] == 1L, "cutoff keeps only files older than 1 day");
+
+        // 5. 复制 / 重命名 / 链接
+        string copy = PlatformPaths.Combine(scratch, "copy.bin");
+        string moved = PlatformPaths.Combine(scratch, "moved.bin");
+        PlatformTests.Assert(PlatformFs.CopyFilePreserve(a, copy) && PlatformFs.GetFileAttrs(copy) != -1, "CopyFilePreserve");
+        PlatformTests.Assert(PlatformFs.MovePath(copy, moved) && PlatformFs.GetFileAttrs(copy) == -1 && PlatformFs.GetFileAttrs(moved) != -1, "MovePath renames");
+        string errOut = "";
+        string linkDir = PlatformPaths.Combine(scratch, "link");
+        string errLink = "";
+        bool linkOk = PlatformFs.CreateLink(linkDir, sub, ref errLink);
+        PlatformTests.Assert(linkOk, "CreateLink succeeds" + (linkOk ? "" : " (" + errLink + ")"));
+        if (linkOk) {
+            string target = PlatformFs.GetLinkTarget(linkDir);
+            PlatformTests.Assert(target != "", "GetLinkTarget resolves (" + target + ")");
+            int la = PlatformFs.GetFileAttrs(linkDir);
+            PlatformTests.Assert((la & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0 && (la & PlatformFs.FILE_ATTR_DIRECTORY) != 0,
+                "link to directory reports reparse + directory bits");
+            // 统计原目录时不得顺着链接把目标再算一遍（a.bin 16 + moved.bin 16 + small.txt 5 = 37）
+            PlatformFs.FastMeasureSubtree(scratch, 0L, null, bf);
+            PlatformTests.Assert(bf[0] == 37L && bf[1] == 3L, "measure does not follow links");
+            string errRemove = "";
+            PlatformTests.Assert(PlatformFs.RemoveLink(linkDir, ref errRemove) && PlatformFs.GetFileAttrs(linkDir) == -1, "RemoveLink removes only the link");
+            PlatformTests.Assert(PlatformFs.GetFileAttrs(small) != -1, "link target survives link removal");
+        }
+        string errDup = "";
+        PlatformTests.Assert(!PlatformFs.CreateLink(moved, sub, ref errDup) && errDup != "", "CreateLink refuses when path already exists");
+
+        // 6. 回收站：只移入并核对，绝不清空
+        string token = "dbtest-" + Convert.ToString(PlatformProcess.CurrentPid()) + "-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        string junk = PlatformPaths.Combine(scratch, token + ".bin");
+        File.WriteAllText(junk, "junk-junk-junk! junk-junk-junk! junk-junk-junk!");
+        bool trashed = PlatformFs.MoveToRecycleBin(junk);
+        PlatformTests.Assert(trashed && PlatformFs.GetFileAttrs(junk) == -1, "MoveToRecycleBin removes source" + (trashed ? "" : " (trash unavailable)"));
+        PlatformTests.Assert(!PlatformFs.MoveToRecycleBin(PlatformPaths.Combine(scratch, "no-such-file.bin")), "MoveToRecycleBin fails for missing file");
+        PlatformTests.Assert(!PlatformFs.MoveToRecycleBin(PlatformPaths.DefaultScanRoot()), "MoveToRecycleBin refuses a volume root");
+        #if !WINDOWS
+        if (trashed) {
+            string trashFiles = "";
+            string trashInfo = "";
+            #if MACOS
+            trashFiles = PlatformPaths.HomeDir() + "/.Trash";
+            #else
+            string dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+            if (dataHome == null || dataHome == "") { dataHome = PlatformPaths.HomeDir() + "/.local/share"; }
+            trashFiles = dataHome + "/Trash/files";
+            trashInfo = dataHome + "/Trash/info";
+            #endif
+            List<string> entries = Directory.GetFileNames(trashFiles);
+            string hit = "";
+            for (int i = 0; i < entries.Count; i = i + 1) {
+                if (entries[i] == token + ".bin" || entries[i].StartsWith(token + ".bin.")) { hit = entries[i]; }
+            }
+            PlatformTests.Assert(hit != "", "trash holds the moved entry");
+            long bytes = PlatformFs.QueryRecycleBinBytes("");
+            PlatformTests.Assert(bytes >= 44L, "QueryRecycleBinBytes counts trash (" + Convert.ToString(bytes) + ")");
+            #if !MACOS
+            if (hit != "") {
+                string infoPath = trashInfo + "/" + hit + ".trashinfo";
+                bool infoOk = File.Exists(infoPath);
+                string infoText = infoOk ? File.ReadAllText(infoPath) : "";
+                PlatformTests.Assert(infoOk && infoText.StartsWith("[Trash Info]") && infoText.Contains("Path=") && infoText.Contains("DeletionDate="),
+                    "trashinfo records original path and date");
+            }
+            #endif
+            // 只删除本测试自己创建的那一个条目
+            if (hit != "") {
+                File.Delete(trashFiles + "/" + hit);
+                #if !MACOS
+                File.Delete(trashInfo + "/" + hit + ".trashinfo");
+                #endif
+            }
+        }
+        #endif
+
+        // 7. 进程：Linux 独有的自动关闭与占用检测（用带唯一名字的子进程，保证不会误伤系统里的其他进程）
+        #if LINUX
+        int self = PlatformProcess.CurrentPid();
+        List<int> pids = new List<int>();
+        List<string> procs = new List<string>();
+        PlatformProcess.ListRunningProcesses(pids, procs);
+        int selfIdx = -1;
+        for (int i = 0; i < pids.Count; i = i + 1) {
+            if (pids[i] == self) { selfIdx = i; }
+        }
+        PlatformTests.Assert(selfIdx >= 0 && procs[selfIdx].Contains("PlatformTests"), "ListRunningProcesses includes self");
+        string selfExe = PlatformProcess.GetProcessExePath(self);
+        PlatformTests.Assert(selfExe != "" && selfExe.Contains("PlatformTests"), "GetProcessExePath resolves self (" + selfExe + ")");
+        PlatformTests.Assert(PlatformProcess.GetProcessMemoryBytes(self) > 0L, "GetProcessMemoryBytes reads RSS");
+        PlatformTests.Assert(PlatformProcess.IsProcessAlive(self) && !PlatformProcess.IsProcessAlive(2147483646), "IsProcessAlive");
+        PlatformTests.Assert(PlatformProcess.IsProtectedSystemProcess("systemd") && PlatformProcess.IsProtectedSystemProcess("/usr/bin/systemd-journald")
+            && PlatformProcess.IsProtectedSystemProcess("bash") == false && PlatformProcess.IsProtectedSystemProcess("PlatformTests"),
+            "IsProtectedSystemProcess: system daemons and self protected, shells not");
+        PlatformTests.Assert(!PlatformProcess.GracefulCloseProcess(self, 500, true), "GracefulCloseProcess refuses to close self");
+
+        // 进程名在内核里最多保留 15 个字符，探针名必须不超过这个长度
+        string probeName = "dbprobe-" + Convert.ToString(self);
+        string probe = PlatformPaths.Combine(scratch, probeName);
+        string errProbe = "";
+        bool probeLink = PlatformFs.CreateLink(probe, "/bin/sleep", ref errProbe);
+        List<string> sleepArgs = new List<string>();
+        sleepArgs.Add("60");
+        int started = probeLink ? Process.StartDetachedSafe(probe, sleepArgs) : -1;
+        Thread.Sleep(400);
+        int child = -1;
+        pids.Clear();
+        procs.Clear();
+        PlatformProcess.ListRunningProcesses(pids, procs);
+        for (int i = 0; i < pids.Count; i = i + 1) {
+            if (pids[i] != self && procs[i] == probeName) { child = pids[i]; }
+        }
+        PlatformTests.Assert(started == 0 && child > 0, "child process started with unique name" + (child > 0 ? " (pid " + Convert.ToString(child) + ")" : ""));
+        if (child > 0) {
+            bool closed = PlatformProcess.GracefulCloseProcess(child, 5000, false);
+            PlatformTests.Assert(closed && !PlatformProcess.IsProcessAlive(child), "SIGTERM closes child gracefully without force");
+        }
+
+        // 占用检测：shell 脚本把测试目录里的文件一直打开着
+        string held = PlatformPaths.Combine(scratch, "held.bin");
+        string script = PlatformPaths.Combine(scratch, "holder.sh");
+        File.WriteAllText(held, "held");
+        File.WriteAllText(script, "#!/bin/sh" + "\n" + "exec 3< \"" + held + "\"" + "\n" + "sleep 60" + "\n");
+        List<string> shArgs = new List<string>();
+        shArgs.Add(script);
+        int holderStarted = Process.StartDetachedSafe("/bin/sh", shArgs);
+        Thread.Sleep(500);
+        List<string> watch = new List<string>();
+        watch.Add(scratch);
+        List<LockHolder> holders = PlatformFs.FindLockingProcesses(watch);
+        int holderPid = holders.Count > 0 ? holders[0].pid : -1;
+        PlatformTests.Assert(holderStarted == 0 && holderPid > 0 && holderPid != self,
+            "FindLockingProcesses detects the process holding a file" + (holderPid > 0 ? " (pid " + Convert.ToString(holderPid) + ", " + holders[0].appName + ")" : ""));
+        if (holderPid > 0) {
+            // shell 与它启动的 sleep 都继承了这个文件描述符，逐个关闭（都只持有本测试目录下的文件）
+            for (int i = 0; i < holders.Count; i = i + 1) {
+                PlatformProcess.GracefulCloseProcess(holders[i].pid, 5000, true);
+            }
+            Thread.Sleep(300);
+            List<LockHolder> after = PlatformFs.FindLockingProcesses(watch);
+            bool stillHeld = false;
+            for (int i = 0; i < after.Count; i = i + 1) {
+                if (after[i].pid != self) { stillHeld = true; }
+            }
+            PlatformTests.Assert(!stillHeld, "lock clears after holder exits");
+        }
+        PlatformTests.Assert(PlatformProcess.GetUserFolderPath("downloads").StartsWith("/"), "GetUserFolderPath returns absolute path");
+        #endif
+
+        // 8. Windows / macOS 的进程基础信息
+        #if !LINUX
+        int me = PlatformProcess.CurrentPid();
+        List<int> allPids = new List<int>();
+        List<string> allNames = new List<string>();
+        PlatformProcess.ListRunningProcesses(allPids, allNames);
+        PlatformTests.Assert(me > 0 && allPids.Count > 0, "ListRunningProcesses returns processes (" + Convert.ToString(allPids.Count) + ")");
+        PlatformTests.Assert(PlatformProcess.IsProcessAlive(me), "IsProcessAlive self");
+        PlatformTests.Assert(PlatformProcess.GetUserFolderPath("downloads") != "", "GetUserFolderPath resolves downloads");
+        #endif
+
+        // 9. 卷根判断与前缀拼接（界面与迁移引擎都靠它们去掉盘符假设）
+        string sysRoot = PlatformPaths.DefaultScanRoot();
+        string sysDeep = PlatformPaths.Combine(PlatformPaths.Combine(sysRoot, "x"), "y");
+        PlatformTests.Assert(PlatformFs.IsOnSystemVolume(sysRoot) && PlatformFs.IsOnSystemVolume(sysDeep) && !PlatformFs.IsOnSystemVolume("relative/x"),
+            "IsOnSystemVolume recognises the system volume and rejects relative paths");
+        string scratchRoot = PlatformFs.VolumeRootOf(scratch);
+        PlatformTests.Assert(scratchRoot != "" && scratch.StartsWith(scratchRoot), "VolumeRootOf returns a prefix of the path (" + scratchRoot + ")");
+        string sep = PlatformPaths.Separator();
+        PlatformTests.Assert(PlatformPaths.Prefix(sep == "/" ? "/a" : "C:\\a") == (sep == "/" ? "/a/" : "C:\\a\\")
+            && PlatformPaths.Prefix(sep == "/" ? "/a/" : "C:\\a\\") == (sep == "/" ? "/a/" : "C:\\a\\"),
+            "Prefix appends the separator exactly once");
+
+        // 10. 清理白名单：ID 唯一、路径绝对、只落在公认的可再生目录；任何非白名单目标一律拒绝
+        List<CleanupRuleDef> rules = CleanupEngine.BuildWhitelist();
+        bool idsUnique = true;
+        bool pathsAbsolute = true;
+        bool pathsContained = true;
+        string homePrefix = PlatformPaths.Prefix(PlatformPaths.HomeDir());
+        for (int i = 0; i < rules.Count; i = i + 1) {
+            CleanupRuleDef r = rules[i];
+            if (r.id == "") { idsUnique = false; }
+            for (int j = i + 1; j < rules.Count; j = j + 1) {
+                if (rules[j].id == r.id) { idsUnique = false; }
+            }
+            for (int p = 0; p < r.paths.Count; p = p + 1) {
+                string rp = r.paths[p];
+                #if WINDOWS
+                if (rp.Length < 3 || rp[1] != ':') { pathsAbsolute = false; }
+                #else
+                if (!rp.StartsWith("/")) { pathsAbsolute = false; }
+                // 只允许用户主目录之内或 /var/ 之下的路径，且绝不能是临时目录本身
+                if (!(rp.StartsWith(homePrefix) || rp.StartsWith("/var/")) || rp == "/tmp" || rp == "/var/tmp"
+                    || rp.StartsWith("/var/lib/docker") || rp == "/var/log") { pathsContained = false; }
+                #endif
+            }
+        }
+        PlatformTests.Assert(rules.Count >= 2 && idsUnique, "BuildWhitelist has unique ids (" + Convert.ToString(rules.Count) + " rules)");
+        PlatformTests.Assert(pathsAbsolute && pathsContained, "BuildWhitelist paths are absolute and confined to regenerable locations");
+        List<string> bad = new List<string>();
+        #if WINDOWS
+        bad.Add("C:\\Windows");
+        bad.Add("temp-sub|C:\\Windows\\win.ini");
+        #else
+        bad.Add("/");
+        bad.Add("temp-sub|/etc");
+        bad.Add("temp-sub|/etc/passwd");
+        bad.Add("temp-sub|/tmp");
+        #endif
+        bad.Add("definitely-not-a-rule");
+        CleanupReport rejected = CleanupEngine.RunCleanup(bad, false);
+        PlatformTests.Assert(rejected.errors.Count == bad.Count && rejected.deletedFiles == 0,
+            "RunCleanup rejects every non-whitelist target (" + Convert.ToString(rejected.errors.Count) + "/" + Convert.ToString(bad.Count) + ")");
+        #if !WINDOWS
+        List<CleanupItem> items = CleanupEngine.ScanCandidates();
+        bool recycleListed = false;
+        for (int i = 0; i < items.Count; i = i + 1) {
+            if (items[i].id == "recycle-bin") { recycleListed = items[i].targetPath == PlatformFs.RecycleBinDisplayPath(); }
+        }
+        PlatformTests.Assert(items.Count >= 2 && recycleListed, "ScanCandidates lists the POSIX rules and the trash (" + Convert.ToString(items.Count) + " items)");
+        #endif
+
+        // 11. 卷边界与特殊文件（macOS / Linux）：别的卷的挂载点在枚举时按链接出现，扫描不会钻进去；
+        //     套接字 / 管道 / 设备文件打 DEVICE 位且不计入文件数，清理器不碰
+        #if !WINDOWS
+        List<string> rootNames = new List<string>();
+        List<long> rootSizes = new List<long>();
+        List<int> rootAttrs = new List<int>();
+        List<long> rootTicks = new List<long>();
+        PlatformFs.FastListDir("/", rootNames, rootSizes, rootAttrs, rootTicks);
+        #if MACOS
+        string foreign = "dev";
+        #else
+        string foreign = "proc";
+        #endif
+        int ifo = PlatformTests.IndexOf(rootNames, foreign);
+        int plainDirs = 0;
+        for (int i = 0; i < rootNames.Count; i = i + 1) {
+            if ((rootAttrs[i] & PlatformFs.FILE_ATTR_DIRECTORY) != 0 && (rootAttrs[i] & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                plainDirs = plainDirs + 1;
+            }
+        }
+        PlatformTests.Assert(ifo >= 0 && (rootAttrs[ifo] & PlatformFs.FILE_ATTR_DIRECTORY) != 0 && (rootAttrs[ifo] & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0,
+            "FastListDir reports another volume's mount point (/" + foreign + ") as a link");
+        PlatformTests.Assert(plainDirs > 0, "FastListDir leaves ordinary directories unmarked (" + Convert.ToString(plainDirs) + " at root)");
+
+        // 前面的进程测试会往 scratch 里放文件，所以基准取“建管道之前”的实测值
+        PlatformFs.FastMeasureSubtree(scratch, 0L, null, bf);
+        long beforeBytes = bf[0];
+        long beforeFiles = bf[1];
+        string fifo = PlatformPaths.Combine(scratch, "pipe.fifo");
+        bool fifoMade = PlatformTests.MakeFifo(fifo, 384) == 0;
+        int fifoAttrs = PlatformFs.GetFileAttrs(fifo);
+        PlatformTests.Assert(fifoMade && fifoAttrs != -1 && (fifoAttrs & PlatformFs.FILE_ATTR_DEVICE) != 0
+            && (fifoAttrs & PlatformFs.FILE_ATTR_DIRECTORY) == 0, "GetFileAttrs marks a FIFO with the device bit");
+        PlatformFs.FastMeasureSubtree(scratch, 0L, null, bf);
+        bool fifoCounted = bf[1] != beforeFiles || bf[0] != beforeBytes;
+        if (fifoMade) { File.Delete(fifo); }
+        PlatformTests.Assert(!fifoCounted, "measure skips special files (" + Convert.ToString(beforeBytes) + " bytes / " + Convert.ToString(beforeFiles) + " files before and after)");
+        PlatformTests.Assert(!fifoMade || PlatformFs.GetFileAttrs(fifo) == -1, "FIFO cleaned up from scratch");
+        #endif
+
+        // 12. 搬家往返（Linux，且有第二个本地卷时）：跨卷迁移后原位置变成符号链接，
+        //     可执行位 / 目录权限 / 修改时间 / 目录内的符号链接都原样带到目标，迁回后恢复成普通目录
+        #if LINUX
+        string srcVol = PlatformFs.VolumeRootOf(scratch);
+        string dstVol = "";
+        List<string> vols = PlatformFs.ListVolumes();
+        for (int i = vols.Count - 1; i >= 0; i = i - 1) {
+            if (vols[i] != srcVol && PlatformFs.CanReceiveMigration(scratch, vols[i]) && PlatformFs.VolumeUsage(vols[i]).availBytes > 104857600L && !LargeFileEngine.IsProtectedSystemPath(vols[i])) { dstVol = vols[i]; break; }
+        }
+        string migSrc = PlatformPaths.Combine(scratch, "migsrc");
+        string migDst = dstVol == "" ? "" : PlatformPaths.Combine(dstVol, ".diskbutler-test-" + Convert.ToString(PlatformProcess.CurrentPid()));
+        if (dstVol == "") {
+            Console.WriteLine("SKIP: migration round-trip (no eligible second fixed volume with 100 MB free)");
+        } else if (PlatformFs.GetFileAttrs(migDst) != -1) {
+            Console.WriteLine("SKIP: migration round-trip (leftover target still present: " + migDst + ")");
+        } else {
+            string priv = PlatformPaths.Combine(migSrc, "private");
+            Directory.CreateDirectoryRecursive(priv);
+            string script = PlatformPaths.Combine(migSrc, "app.sh");
+            string secret = PlatformPaths.Combine(priv, "secret.txt");
+            File.WriteAllText(script, "#!/bin/sh" + "\n" + "echo hi" + "\n");
+            File.WriteAllText(secret, "s3cret");
+            PlatformTests.Chmod(script, 493); // 0755 可执行
+            PlatformTests.Chmod(priv, 448);   // 0700 仅属主可进
+            File.SetLastWriteTime(script, 1700000000L); // 一个确定的旧时间，便于核对有没有被带过去
+            PlatformFs.CreateRawLink(PlatformPaths.Combine(migSrc, "latest.sh"), "app.sh");           // 相对链接
+            PlatformFs.CreateRawLink(PlatformPaths.Combine(migSrc, "gone.lnk"), "no-such-file");      // 悬空链接
+            PlatformTests.MakeFifo(PlatformPaths.Combine(migSrc, "pipe"), 384);                      // 管道：读取会阻塞，必须跳过
+            List<string> mNames = new List<string>();
+            List<long> mSizes = new List<long>();
+            List<int> mAttrs = new List<int>();
+            List<long> mTicks = new List<long>();
+            PlatformFs.FastListDir(migSrc, mNames, mSizes, mAttrs, mTicks);
+            long scriptTicks = mTicks[PlatformTests.IndexOf(mNames, "app.sh")];
+
+            MigrationPlan plan = MigrationEngine.Preflight(migSrc, migDst, "junction", "");
+            PlatformTests.Assert(plan.ok, "Preflight accepts a cross-volume move" + (plan.ok ? " (" + srcVol + " -> " + dstVol + ")" : " (" + plan.reason + ")"));
+            if (plan.ok) {
+                MigrationReport mr = MigrationEngine.ExecuteMigration("dbtest-mig", "dbtest", migSrc, migDst, "junction", "", null, null);
+                PlatformTests.Assert(mr.ok, "ExecuteMigration completes" + (mr.ok ? "" : " (" + mr.message + ")"));
+                if (mr.ok) {
+                    int srcAttrs = PlatformFs.GetFileAttrs(migSrc);
+                    PlatformTests.Assert((srcAttrs & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0
+                        && PlatformFs.GetLinkTarget(migSrc) == PlatformPaths.TrimDir(migDst),
+                        "source path is now a symbolic link to the target (" + migDst + ")");
+                    List<string> dNames = new List<string>();
+                    List<long> dSizes = new List<long>();
+                    List<int> dAttrs = new List<int>();
+                    List<long> dTicks = new List<long>();
+                    PlatformFs.FastListDir(migDst, dNames, dSizes, dAttrs, dTicks);
+                    int iScript = PlatformTests.IndexOf(dNames, "app.sh");
+                    PlatformTests.Assert(iScript >= 0 && dTicks[iScript] == scriptTicks, "file modification time is carried over");
+                    PlatformTests.Assert(PlatformTests.IndexOf(dNames, "pipe") < 0, "FIFO is not copied (would block)");
+                    PlatformTests.Assert(PlatformFs.GetLinkTarget(PlatformPaths.Combine(migDst, "latest.sh")) == "app.sh"
+                        && PlatformFs.GetLinkTarget(PlatformPaths.Combine(migDst, "gone.lnk")) == "no-such-file",
+                        "relative and dangling symbolic links are replayed as-is");
+
+                    // 目标卷存不下权限位时（FAT / 网络盘）不强求；存得下就必须原样带过去
+                    string probe = PlatformPaths.Combine(migDst, "mode-probe.tmp");
+                    File.WriteAllText(probe, "x");
+                    PlatformTests.Chmod(probe, 448);
+                    bool targetKeepsModes = PlatformTests.FileModeBits(probe) == 448;
+                    File.Delete(probe);
+                    if (!targetKeepsModes) {
+                        Console.WriteLine("SKIP: permission bits (target volume " + dstVol + " cannot store them)");
+                    } else {
+                        PlatformTests.Assert(PlatformTests.FileModeBits(PlatformPaths.Combine(migDst, "app.sh")) == 493, "executable bit is carried over (0755)");
+                        PlatformTests.Assert(PlatformTests.FileModeBits(PlatformPaths.Combine(migDst, "private")) == 448, "private directory mode is carried over (0700)");
+                    }
+
+                    MigrationReport rb = MigrationEngine.RollbackMigration("dbtest-mig");
+                    bool restored = rb.ok && (PlatformFs.GetFileAttrs(migSrc) & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0
+                        && File.ReadAllText(secret) == "s3cret" && PlatformFs.GetFileAttrs(migDst) == -1
+                        && PlatformFs.GetLinkTarget(PlatformPaths.Combine(migSrc, "latest.sh")) == "app.sh";
+                    PlatformTests.Assert(restored, "RollbackMigration restores a real directory with its content and links" + (rb.ok ? "" : " (" + rb.message + ")"));
+                    PlatformTests.Assert(MigrationEngine.LoadAndCheckLedger().Count == 0, "ledger is empty after rollback");
+                }
+            }
+            if (PlatformFs.GetFileAttrs(migSrc) != -1) { Directory.DeleteRecursive(migSrc); }
+            if (migDst != "" && PlatformFs.GetFileAttrs(migDst) != -1) { Directory.DeleteRecursive(migDst); }
+        }
+        #endif
+
+        Directory.DeleteRecursive(scratch);
+        Console.WriteLine("TOTAL FAILURES: " + Convert.ToString(PlatformTests.failures));
+        Environment.Exit(PlatformTests.failures);
+    }
+}

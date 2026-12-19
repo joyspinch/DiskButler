@@ -1,0 +1,1062 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>磁盘管家 · DiskButler</title>
+<style>
+  body {
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: row;
+    background: var(--bg-secondary);
+  }
+  .sidebar {
+    width: 202px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-small);
+    padding: var(--padding-large) var(--padding-medium);
+    background: var(--bg-primary);
+    border-right: 1px solid var(--divider);
+  }
+  .brand-lockup {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 8px;
+  }
+  .brand-icon { width: 40px; height: 40px; flex-shrink: 0; }
+  .brand-title { font-size: var(--font-size-large); font-weight: bold; }
+  .brand-sub { font-size: var(--font-size-tiny); color: var(--text-tertiary); }
+  .nav-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: var(--gap-medium);
+  }
+  .side-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px 8px 0 8px;
+  }
+  .spacer { flex-grow: 1; }
+  .main-area {
+    flex-grow: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .page {
+    flex-grow: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-medium);
+    padding: var(--padding-large);
+  }
+  .page-header {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--gap-medium);
+    flex-shrink: 0;
+  }
+  .page-header > button, .page-header > .badge-pill {
+    flex-shrink: 0;
+  }
+  .page-heading {
+    flex-grow: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .page-title { font-size: var(--font-size-huge); font-weight: bold; }
+  .card-heading { font-size: var(--font-size-large); font-weight: bold; }
+  .bar-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--gap-medium);
+    flex-shrink: 0;
+  }
+  .bar-tight {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--gap-small);
+    flex-shrink: 0;
+  }
+  .overview-card {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--gap-large);
+    padding: var(--padding-medium) var(--padding-large);
+    flex-shrink: 0;
+  }
+  .seg-bar {
+    display: flex;
+    flex-direction: row;
+    height: 10px;
+    border-radius: 5px;
+    background: var(--bg-tertiary);
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .seg-item {
+    height: 10px;
+    border-radius: 3px;
+    min-width: 0;
+  }
+  .legend-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--gap-medium);
+    flex-shrink: 0;
+  }
+  .legend-item {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+  .crumb-strip {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 2px;
+    flex-grow: 1;
+    min-width: 0;
+  }
+  .badge-pill {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--bg-tertiary);
+    flex-shrink: 0;
+  }
+  .badge-pill > label { color: var(--text-secondary); font-size: var(--font-size-tiny); font-weight: bold; }
+  .badge-pill.success { background: var(--success-soft-bg); }
+  .badge-pill.success > label { color: var(--success); }
+  .badge-pill.warning { background: var(--warning-soft-bg); }
+  .badge-pill.warning > label { color: var(--warning); }
+  .badge-pill.info { background: var(--info-soft-bg); }
+  .badge-pill.info > label { color: var(--info); }
+  .badge-pill.error { background: var(--error-soft-bg); }
+  .badge-pill.error > label { color: var(--error); }
+  .badge-pill.primary { background: var(--primary-soft-bg); }
+  .badge-pill.primary > label { color: var(--primary); }
+  .pill-solid {
+    padding: 3px 10px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .size-hero {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: var(--padding-medium);
+    background: var(--bg-secondary);
+    border-radius: var(--radius-medium);
+    flex-shrink: 0;
+  }
+  .advice-callout {
+    display: flex;
+    flex-direction: column;
+    padding: 8px 12px;
+    background: var(--primary-soft-bg);
+    border-left: 3px solid var(--primary);
+    border-radius: var(--radius-small);
+    flex-shrink: 0;
+  }
+  .hero-num { font-size: var(--font-size-huge); font-weight: bold; }
+  .drive-strip {
+    display: flex;
+    flex-direction: row;
+    gap: var(--gap-medium);
+    flex-shrink: 0;
+  }
+  .card-col {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-small);
+    padding: var(--padding-medium);
+  }
+  .kpi-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: var(--padding-medium);
+  }
+  .confirm-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-small);
+    padding: var(--padding-small) var(--padding-medium);
+    border: 1px solid var(--primary);
+    flex-shrink: 0;
+  }
+  .path-box {
+    flex-grow: 1;
+    min-width: 0;
+    padding: var(--padding-tiny) var(--padding-small);
+    background: var(--bg-secondary);
+    border-radius: var(--radius-small);
+  }
+  .split-row {
+    flex-grow: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+    gap: var(--gap-large);
+  }
+  .col-main { flex-grow: 3; flex-basis: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--gap-small); padding: var(--padding-medium); }
+  .col-side { flex-grow: 2; flex-basis: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--gap-small); padding: var(--padding-medium); }
+  .col-tree { flex-grow: 19; flex-basis: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--gap-small); padding: var(--padding-medium); }
+  .col-detail { flex-grow: 10; flex-basis: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--gap-small); padding: var(--padding-medium); }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--gap-medium);
+    flex-shrink: 0;
+  }
+  .kpi-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--gap-medium);
+    flex-shrink: 0;
+  }
+  .kpi-val { font-size: var(--font-size-large); font-weight: bold; }
+  .triage-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: var(--padding-medium);
+    border-top: 3px solid var(--divider);
+  }
+  .triage-clean { border-top-color: var(--success); }
+  .triage-migrate { border-top-color: var(--primary); }
+  .triage-keep { border-top-color: var(--text-tertiary); }
+  .triage-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--gap-small);
+  }
+  .triage-num { font-size: var(--font-size-huge); font-weight: bold; }
+  .chart-box { flex-grow: 1; min-height: 200px; }
+  .scroll-list {
+    flex-grow: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    overflow-y: auto;
+  }
+  .grid-host {
+    flex-grow: 1;
+    min-width: 0;
+    min-height: 150px;
+    display: flex;
+    flex-direction: column;
+  }
+  .row-item {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--gap-medium);
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--divider);
+    border-radius: var(--radius-small);
+  }
+  .row-item:hover {
+    background: var(--bg-hover);
+  }
+  .row-col {
+    flex-grow: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .w-size { width: 84px; flex-shrink: 0; text-align: right; font-weight: bold; }
+  .btn-act { width: 68px; flex-shrink: 0; }
+  .grow { flex-grow: 1; min-width: 0; }
+  .status-bar {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--gap-small);
+    padding: 5px var(--padding-large);
+    background: var(--bg-primary);
+    border-top: 1px solid var(--divider);
+  }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 4px;
+    margin-right: 4px;
+    background: var(--success);
+    flex-shrink: 0;
+  }
+  .nav-list > button, .more-nav > button { height: 40px; border-radius: 9px; }
+  .nav-list { gap: 7px; }
+  .more-nav { display: flex; flex-direction: column; gap: 5px; }
+  .home { padding: 22px 26px; gap: 18px; overflow-y: auto; }
+  .home-title { font-size: 24px; font-weight: bold; }
+  .arena { display: flex; flex-direction: row; align-items: center; border-radius: 22px; background: #0c1635; padding: 8px 8px 8px 36px; flex-grow: 1; min-height: 300px; flex-shrink: 0; overflow: hidden; }
+  .pitch { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; flex-shrink: 0; width: 384px; }
+  .arena .kicker { font-size: 15px; font-weight: bold; color: #61f3dd; }
+  .arena .headline { font-size: 36px; color: #ffffff; font-weight: bold; }
+  .arena .promise { color: #c5d3f4; font-size: 15px; }
+  .arena .impact { background: #55f1d1; color: #0b2440; font-weight: bold; font-size: 20px; height: 56px; width: 244px; border: 0; border-radius: 14px; }
+  .arena .impact:hover { background: #87ffe5; color: #07142e; }
+  .arena .impact:active { background: #33d3c1; color: #07142e; }
+  .arena .stop-impact { background: #ffdb79; color: #251c0a; }
+  .battle { flex-grow: 1; min-width: 0; height: 320px; }
+  .launchers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; flex-shrink: 0; }
+  .launch { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; background: var(--bg-primary); border-radius: 14px; border: 1px solid var(--divider); }
+  .launch .entry { font-size: 17px; font-weight: bold; flex-grow: 1; }
+  .launch .open { height: 32px; border-radius: 8px; }
+  .tile { width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; border-radius: 11px; }
+  .sea { background: #d6f9f2; } .sea > iconview { color: #007968; }
+  .sky { background: #e1ebff; } .sky > iconview { color: #2356cc; }
+  .iris { background: #eee5ff; } .iris > iconview { color: #7240c7; }
+  .scan-hero { display: flex; flex-direction: row; align-items: center; gap: 20px; padding: 18px 24px; border-radius: 18px; background: #0c1635; flex-shrink: 0; }
+  .scan-hero .number { font-size: 29px; font-weight: bold; color: #ffffff; }
+  .scan-hero .scan-caption { font-size: 14px; color: #6cf4dc; }
+  .scan-hero .scan-text { color: #cad7f6; font-size: 14px; }
+  .scan-hero .scan-action { height: 46px; width: 202px; font-size: 17px; border-radius: 12px; background: #55f1d1; color: #092846; font-weight: bold; }
+  .scan-hero .scan-action:hover { background: #83ffde; color: #092846; }
+  .scan-hero .stop-action { background: #ffda78; }
+  .scan-stack { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+  .scan-body { display: flex; flex-direction: row; gap: 16px; flex-grow: 1; min-height: 366px; }
+  .scan-groups { display: flex; flex-direction: column; width: 224px; flex-shrink: 0; gap: 12px; }
+  .scan-block { background: var(--bg-primary); border-radius: 14px; border: 1px solid var(--divider); padding: 14px; gap: 10px; display: flex; flex-direction: column; }
+  .scan-block .group-title { font-weight: bold; font-size: 16px; }
+  .scan-select { height: 30px; width: 30px; flex-shrink: 0; }
+  .scan-detail { flex-grow: 1; min-width: 0; padding: 14px 20px; gap: 8px; }
+  .source-row { display: flex; flex-direction: row; align-items: center; min-height: 52px; gap: 10px; border-bottom: 1px solid var(--divider); flex-shrink: 0; }
+  .source-row .source-name { font-size: 16px; font-weight: bold; }
+  .leaf-row { display: flex; flex-direction: row; align-items: center; gap: 8px; padding-left: 24px; height: 36px; flex-shrink: 0; }
+  .scan-fold { width: 82px; height: 29px; flex-shrink: 0; }
+  .scan-detail .scan-file { font-size: 14px; }
+</style>
+</head>
+<body data-zan-design id="DiskButler" data-win-w="1240" data-win-h="790" data-win-title="磁盘管家 · DiskButler" data-win-center="true" data-win-zoom="0">
+
+  <div class="sidebar">
+    <div class="brand-lockup">
+      <img class="brand-icon" src="assets/brand.png" alt="DiskButler" />
+      <div class="row-col">
+        <label class="brand-title">磁盘管家</label>
+        <label class="brand-sub">DiskButler</label>
+      </div>
+    </div>
+
+    <div class="nav-list">
+      <button id="NavHome" class="menu-item active" icon="home" @click="OnNavHome">优化中心</button>
+      <button id="NavCleanup" class="menu-item" icon="trash" @click="OnNavCleanup">垃圾清理</button>
+      <button id="NavLargeFiles" class="menu-item" icon="archive" @click="OnNavLargeFiles">大文件整理</button>
+      <button id="NavMigration" class="menu-item" icon="upload" @click="OnNavMigration">空间搬家</button>
+      <divider></divider>
+      <button id="MoreBtn" class="menu-item" icon="settings" @click="OnMoreTools" bind:text="moreToolsText"></button>
+      <div id="MoreTools" class="more-nav">
+        <button id="NavAdvisor" class="menu-item" icon="check" @click="OnNavAdvisor">智能向导</button>
+        <button id="NavInsight" class="menu-item" icon="chart-bar" @click="OnNavInsight">磁盘透视</button>
+        <button id="NavStartup" class="menu-item" icon="play" @click="OnNavStartup">启动管理</button>
+        <button id="NavMemory" class="menu-item" icon="settings" @click="OnNavMemory">内存体检</button>
+        <button id="TeachRuleBtn" class="menu-item" icon="edit" @click="OnToggleTeachCard">添加软件说明</button>
+      </div>
+    </div>
+
+    <div class="spacer"></div>
+    <divider></divider>
+
+    <div class="side-meta">
+      <label id="PrivilegeBadge" class="tiny hint" bind="privilegeText"></label>
+      <label class="tiny hint">v1.5   /   本地运行</label>
+    </div>
+  </div>
+
+  <div class="main-area">
+
+    <div id="PageHome" class="page home">
+      <div class="page-header">
+        <label class="home-title">优化中心</label>
+        <div class="spacer"></div>
+        <button id="PracticeBtn" class="tertiary" icon="play" @click="OnPractice">试玩特效</button>
+        <button id="MotionBtn" class="tertiary" @click="OnMotion" bind:text="motionLabel"></button>
+        <button id="SoundBtn" class="tertiary" @click="OnSound" bind:text="soundLabel"></button>
+      </div>
+      <div id="ScanReview" class="scan-stack grow" style="gap: 14px;">
+        <div class="scan-hero">
+          <img src="assets/brand.png" style="width: 76px; height: 76px;" alt="磁盘管家" />
+          <div class="scan-stack grow">
+            <label class="scan-caption" bind="planPhase"></label>
+            <label id="PlanTotal" class="number" bind="planTotal"></label>
+            <label id="PlanSummary" class="scan-text" bind="planSummary"></label>
+          </div>
+          <div class="scan-stack">
+            <button id="CancelScanHome" class="scan-action stop-action" @click="OnStopOptimize">取消扫描</button>
+            <button id="SmashSelected" class="scan-action" bind:text="smashLabel" @click="OnSmashSelected"></button>
+            <button id="PickDefaults" class="scan-action" @click="OnRestorePlan">选择推荐项</button>
+            <button id="FinishEmpty" class="scan-action" @click="OnClosePlan">返回首页</button>
+          </div>
+        </div>
+        <progress id="HomeProgress" style="height: 18px;" bind="planPercent"></progress>
+        <div class="bar-row">
+          <label id="PlanHint" class="secondary grow" bind="planHint"></label>
+          <button id="RestorePlan" class="tertiary small" @click="OnRestorePlan">恢复推荐</button>
+          <button id="ClearPlan" class="tertiary small" @click="OnClearPlan">全不选</button>
+          <button id="ClosePlan" class="tertiary small" @click="OnClosePlan">暂不清理</button>
+        </div>
+        <div class="scan-body">
+          <div class="scan-groups">
+            <div id="GroupCard0" class="scan-block">
+              <div class="bar-tight">
+                <checkbox class="scan-select" id="GroupPick0" @change="OnGroupPick0"></checkbox>
+                <label class="group-title">浏览器缓存</label>
+              </div>
+              <label id="GroupInfo0" class="secondary small"></label>
+              <button id="GroupOpen0" class="tertiary small" @click="OnGroupOpen0">查看分类</button>
+            </div>
+            <div id="GroupCard1" class="scan-block">
+              <div class="bar-tight">
+                <checkbox class="scan-select" id="GroupPick1" @change="OnGroupPick1"></checkbox>
+                <label class="group-title">系统缩略图</label>
+              </div>
+              <label id="GroupInfo1" class="secondary small"></label>
+              <button id="GroupOpen1" class="tertiary small" @click="OnGroupOpen1">查看分类</button>
+            </div>
+            <div class="scan-block">
+              <label class="group-title">保留个人资料</label>
+              <label class="secondary small" wrap="true">不选照片、文档和登录信息。回收站需单独处理。</label>
+              <button class="tertiary small" id="ReviewManual" @click="OnNavCleanup">更多清理项目</button>
+            </div>
+          </div>
+          <div class="scan-block scan-detail">
+            <div class="bar-row"><label class="card-heading grow" bind="planGroupTitle"></label><label class="secondary small">已选 / 发现</label></div>
+            <divider></divider>
+            <div class="source-row" id="SourceRow0">
+              <checkbox class="scan-select" id="SourcePick0" @change="OnSourcePick0"></checkbox>
+              <div class="tile sky"><iconview icon="globe" size="19"></iconview></div>
+              <div class="scan-stack grow"><label id="SourceName0" class="source-name"></label><label id="SourceState0" class="secondary small"></label></div>
+              <label id="SourceBytes0"></label>
+              <button class="tertiary small scan-fold" id="SourceOpen0" @click="OnSourceOpen0">展开</button>
+            </div>
+            <div class="source-row" id="SourceRow1">
+              <checkbox class="scan-select" id="SourcePick1" @change="OnSourcePick1"></checkbox>
+              <div class="tile sea"><iconview icon="globe" size="19"></iconview></div>
+              <div class="scan-stack grow"><label id="SourceName1" class="source-name"></label><label id="SourceState1" class="secondary small"></label></div>
+              <label id="SourceBytes1"></label>
+              <button class="tertiary small scan-fold" id="SourceOpen1" @click="OnSourceOpen1">展开</button>
+            </div>
+            <div class="source-row" id="SourceRow2">
+              <checkbox class="scan-select" id="SourcePick2" @change="OnSourcePick2"></checkbox>
+              <div class="tile iris"><iconview icon="globe" size="19"></iconview></div>
+              <div class="scan-stack grow"><label id="SourceName2" class="source-name"></label><label id="SourceState2" class="secondary small"></label></div>
+              <label id="SourceBytes2"></label>
+              <button class="tertiary small scan-fold" id="SourceOpen2" @click="OnSourceOpen2">展开</button>
+            </div>
+            <div class="source-row" id="SourceRow3">
+              <checkbox class="scan-select" id="SourcePick3" @change="OnSourcePick3"></checkbox>
+              <div class="tile sky"><iconview icon="globe" size="19"></iconview></div>
+              <div class="scan-stack grow"><label id="SourceName3" class="source-name"></label><label id="SourceState3" class="secondary small"></label></div>
+              <label id="SourceBytes3"></label>
+              <button class="tertiary small scan-fold" id="SourceOpen3" @click="OnSourceOpen3">展开</button>
+            </div>
+            <div class="source-row" id="SourceRow4">
+              <checkbox class="scan-select" id="SourcePick4" @change="OnSourcePick4"></checkbox>
+              <div class="tile iris"><iconview icon="image" size="19"></iconview></div>
+              <div class="scan-stack grow"><label id="SourceName4" class="source-name"></label><label id="SourceState4" class="secondary small"></label></div>
+              <label id="SourceBytes4"></label>
+              <button class="tertiary small scan-fold" id="SourceOpen4" @click="OnSourceOpen4">展开</button>
+            </div>
+            <div class="scan-stack" id="PlanFiles" style="gap: 2px;">
+              <div class="leaf-row" id="LeafRow0">
+                <checkbox class="scan-select" id="LeafPick0" @change="OnLeafPick0"></checkbox>
+                <label class="scan-file grow" id="LeafName0"></label><label class="secondary small" id="LeafBytes0"></label>
+                <button class="tertiary small" id="LeafPath0" @click="OnLeafPath0">位置</button>
+              </div>
+              <div class="leaf-row" id="LeafRow1">
+                <checkbox class="scan-select" id="LeafPick1" @change="OnLeafPick1"></checkbox>
+                <label class="scan-file grow" id="LeafName1"></label><label class="secondary small" id="LeafBytes1"></label>
+                <button class="tertiary small" id="LeafPath1" @click="OnLeafPath1">位置</button>
+              </div>
+              <div class="leaf-row" id="LeafRow2">
+                <checkbox class="scan-select" id="LeafPick2" @change="OnLeafPick2"></checkbox>
+                <label class="scan-file grow" id="LeafName2"></label><label class="secondary small" id="LeafBytes2"></label>
+                <button class="tertiary small" id="LeafPath2" @click="OnLeafPath2">位置</button>
+              </div>
+              <div class="leaf-row" id="LeafRow3">
+                <checkbox class="scan-select" id="LeafPick3" @change="OnLeafPick3"></checkbox>
+                <label class="scan-file grow" id="LeafName3"></label><label class="secondary small" id="LeafBytes3"></label>
+                <button class="tertiary small" id="LeafPath3" @click="OnLeafPath3">位置</button>
+              </div>
+              <div class="leaf-row" id="LeafRow4">
+                <checkbox class="scan-select" id="LeafPick4" @change="OnLeafPick4"></checkbox>
+                <label class="scan-file grow" id="LeafName4"></label><label class="secondary small" id="LeafBytes4"></label>
+                <button class="tertiary small" id="LeafPath4" @click="OnLeafPath4">位置</button>
+              </div>
+              <div class="bar-tight" id="LeafPager">
+                <div class="spacer"></div>
+                <button id="LeafPrevious" class="tertiary small" @click="OnPrevFiles">上一页</button>
+                <label class="secondary small" bind="planPage"></label>
+                <button id="LeafNext" class="tertiary small" @click="OnNextFiles">下一页</button>
+              </div>
+            </div>
+            <div class="spacer"></div>
+            <label id="PlanNote" class="secondary small" wrap="true" bind="planNote"></label>
+          </div>
+        </div>
+      </div>
+      <div class="arena" id="Arena">
+        <div class="pitch">
+          <label class="kicker" bind="crushKicker"></label>
+          <label id="CrushTitle" class="headline" bind="crushTitle"></label>
+          <label id="CrushNote" class="promise" bind="crushNote"></label>
+          <progress id="SmashProgress" style="width: 310px; height: 18px;" bind="smashPercent"></progress>
+          <button id="OptimizeBtn" class="primary impact" @click="OnOptimize" bind:text="crushButton"></button>
+          <button id="CancelOptimizeBtn" class="impact stop-impact" @click="OnStopOptimize" bind:text="crushStopLabel">停止优化</button>
+          <label class="promise" bind="crushLimit"></label>
+        </div>
+        <img id="CrushScene" class="battle" src="assets/crush/0.png" alt="磁盘管家与缓存小怪" />
+      </div>
+      <div id="HomeOptions" class="bar-row">
+        <label class="card-heading">自己动手</label>
+        <div class="spacer"></div>
+        <label class="small secondary" bind="advisorDriveHealthText"></label>
+        <button id="HomeInsight" class="tertiary small" icon="chart-bar" @click="OnNavInsight">查看占用</button>
+      </div>
+      <div id="HomeTasks" class="launchers">
+        <div class="launch">
+          <div class="bar-row"><div class="tile sea"><iconview icon="trash" size="21"></iconview></div><label class="entry">垃圾清理</label></div>
+          <label class="secondary">先看清每一项，再决定删什么。</label>
+          <button id="HomeClean" class="secondary open" @click="OnNavCleanup">挑选清理项</button>
+        </div>
+        <div class="launch">
+          <div class="bar-row"><div class="tile sky"><iconview icon="archive" size="21"></iconview></div><label class="entry">大文件整理</label></div>
+          <label class="secondary">找出大文件，按类型分开放好。</label>
+          <button id="HomeLarge" class="secondary open" @click="OnNavLargeFiles">找大文件</button>
+        </div>
+        <div class="launch">
+          <div class="bar-row"><div class="tile iris"><iconview icon="upload" size="21"></iconview></div><label class="entry">空间搬家</label></div>
+          <label class="secondary">换个盘存放，核对完成再切换。</label>
+          <button id="HomeMove" class="secondary open" @click="OnNavMigration">搬文件夹</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 页面 0：智能向导（小白最简单操作入口：一眼分清「可直接清理」「建议搬家」「系统锁定勿删」） -->
+    <div id="PageAdvisor" class="page">
+      <div class="page-header">
+        <div class="page-heading">
+          <label class="page-title">磁盘体检</label>
+          <label class="tiny hint" bind="advisorSubtitle"></label>
+        </div>
+        <div class="badge-pill">
+          <label bind="advisorDriveHealthText"></label>
+        </div>
+        <button id="StopAdvisorBtn" class="tertiary small" icon="stop" @click="OnCancelAdvisor">停止</button>
+        <button id="ScanAdvisorBtn" class="primary" icon="refresh" @click="OnRunAdvisorScan">一键体检</button>
+      </div>
+
+      <!-- 顶部三色分诊总结卡：绿=可直接清理，蓝=建议搬家，灰=系统保护勿删 -->
+      <div class="kpi-grid-3">
+        <panel data-style="card" class="card triage-card triage-clean">
+          <div class="triage-head">
+            <div class="badge-pill success"><label>可直接清理</label></div>
+            <div class="spacer"></div>
+            <label class="tiny hint" bind="advCleanCountText"></label>
+          </div>
+          <label class="triage-num" bind="advCleanSizeText"></label>
+          <label class="tiny secondary" wrap="true">清理后无法恢复，部分缓存会重新下载。</label>
+          <div class="bar-tight">
+            <button id="AdvQuickCleanBtn" class="secondary primary small" icon="trash" @click="OnAdvisorQuickClean">预览清理</button>
+            <button id="AdvViewCleanBtn" class="tertiary small" @click="OnAdvisorFilterClean">看清理项</button>
+          </div>
+        </panel>
+
+        <panel data-style="card" class="card triage-card triage-migrate">
+          <div class="triage-head">
+            <div class="badge-pill primary"><label>建议搬家</label></div>
+            <div class="spacer"></div>
+            <label class="tiny hint" bind="advMigrateCountText"></label>
+          </div>
+          <label class="triage-num" bind="advMigrateSizeText"></label>
+          <label class="tiny secondary" wrap="true">文件还要用？选一个新位置，核对副本后再切换。</label>
+          <div class="bar-tight">
+            <button id="AdvViewMigrateBtn" class="secondary small" icon="upload" @click="OnAdvisorFilterMigrate">只看建议转移</button>
+            <button id="AdvGoMigratePageBtn" class="tertiary small" @click="OnNavMigration">进入搬家页</button>
+          </div>
+        </panel>
+
+        <panel data-style="card" class="card triage-card triage-keep">
+          <div class="triage-head">
+            <div class="badge-pill"><label>系统保护勿删</label></div>
+            <div class="spacer"></div>
+            <label class="tiny hint" bind="advKeepCountText"></label>
+          </div>
+          <label class="triage-num" bind="advKeepSizeText"></label>
+          <label class="tiny secondary" wrap="true">系统文件自动跳过，可查看保护原因。</label>
+          <div class="bar-tight">
+            <button id="AdvViewKeepBtn" class="tertiary small" @click="OnAdvisorFilterKeep">查看原因</button>
+            <button id="AdvGoInsightBtn" class="tertiary small" @click="OnNavInsight">透视全盘</button>
+          </div>
+        </panel>
+      </div>
+
+      <!-- 一步安全清理二次确认栏 -->
+      <panel id="AdvisorConfirmBar" data-style="card" class="card confirm-card">
+        <label class="small" style="font-weight: bold;" wrap="true" bind="advisorConfirmText"></label>
+        <div class="bar-row">
+          <button id="AdvisorConfirmExecBtn" class="primary small" icon="check" @click="OnAdvisorConfirmClean">确认处理</button>
+          <button id="AdvisorConfirmCancelBtn" class="tertiary small" @click="OnAdvisorCancelConfirm">取消</button>
+        </div>
+      </panel>
+
+      <!-- 统一分诊操作清单 -->
+      <panel data-style="card" class="card grow card-col" style="min-height: 0;">
+        <div class="bar-row">
+          <div class="bar-tight">
+            <button id="AdvFilterAllBtn" class="secondary primary small" @click="OnAdvisorFilterAll">全部建议</button>
+            <button id="AdvFilterCleanBtn" class="tertiary small" @click="OnAdvisorFilterClean">清理项目</button>
+            <button id="AdvFilterMigrateBtn" class="tertiary small" @click="OnAdvisorFilterMigrate">建议转移</button>
+            <button id="AdvFilterKeepBtn" class="tertiary small" @click="OnAdvisorFilterKeep">请勿删除</button>
+          </div>
+          <div class="spacer"></div>
+          <label class="tiny hint" bind="advisorActionHint"></label>
+        </div>
+        <divider></divider>
+        <div id="AdvisorGridHost" class="grid-host"></div>
+      </panel>
+    </div>
+
+    <!-- 页面 1：磁盘透视 -->
+    <div id="PageInsight" class="page">
+      <div class="page-header">
+        <div class="page-heading">
+          <label class="page-title">磁盘透视</label>
+          <label class="tiny hint">看清每一寸空间被谁占用，单击看解读，双击色块可层层深入</label>
+        </div>
+        <button id="PickScanFolderBtn" class="secondary small" icon="folder" @click="OnPickScanFolder">选文件夹...</button>
+        <button id="StopScanBtn" class="tertiary small" icon="stop" @click="OnCancelScan">停止扫描</button>
+      </div>
+
+      <!-- 顶部空间构成总览立体卡 -->
+      <panel data-style="card" class="card overview-card">
+        <select id="DriveSelect" style="width: 176px; flex-shrink: 0;"></select>
+        <div class="row-col" style="gap: 6px;">
+          <div class="bar-row">
+            <label class="small" style="font-weight: bold;" bind="overviewUsedText"></label>
+            <div class="spacer"></div>
+            <label class="small primary" style="font-weight: bold;" bind="overviewFreeText"></label>
+          </div>
+          <div class="seg-bar">
+            <div id="SegSys" class="seg-item" style="background: #4F8FF7; flex-grow: 1;"></div>
+            <div id="SegSoft" class="seg-item" style="background: #9B72F2; flex-grow: 0;"></div>
+            <div id="SegCache" class="seg-item" style="background: #F5B82E; flex-grow: 0;"></div>
+            <div id="SegPersonal" class="seg-item" style="background: #22C58B; flex-grow: 0;"></div>
+            <div id="SegSysFile" class="seg-item" style="background: #8D99AE; flex-grow: 0;"></div>
+            <div id="SegOther" class="seg-item" style="background: #CBD5E1; flex-grow: 0;"></div>
+            <div id="SegFree" class="seg-item" style="background: #E2E8F0; flex-grow: 1;"></div>
+          </div>
+          <div class="legend-row">
+            <div class="legend-item"><div class="dot" style="background: #4F8FF7;"></div><label class="tiny secondary" bind="legSysText"></label></div>
+            <div class="legend-item"><div class="dot" style="background: #9B72F2;"></div><label class="tiny secondary" bind="legSoftText"></label></div>
+            <div class="legend-item"><div class="dot" style="background: #F5B82E;"></div><label class="tiny secondary" bind="legCacheText"></label></div>
+            <div class="legend-item"><div class="dot" style="background: #22C58B;"></div><label class="tiny secondary" bind="legPersonalText"></label></div>
+            <div class="legend-item"><div class="dot" style="background: #8D99AE;"></div><label class="tiny secondary" bind="legSysFileText"></label></div>
+            <div class="legend-item"><div class="dot" style="background: #CBD5E1;"></div><label class="tiny secondary" bind="legOtherText"></label></div>
+          </div>
+        </div>
+        <button id="ScanBtn" class="primary" icon="refresh" style="width: 118px; flex-shrink: 0;" @click="OnStartScan">重新扫描</button>
+      </panel>
+
+      <!-- 教它认识更多软件：自定义规则面板 -->
+      <panel id="TeachCard" data-style="card" class="card confirm-card">
+        <div class="bar-row">
+          <label class="small" style="font-weight: bold;">教它认识更多软件（保存到本地知识库并即时生效，无需重扫）</label>
+          <div class="spacer"></div>
+          <button id="TeachCloseBtn" class="tertiary small" @click="OnCloseTeachCard">收起</button>
+        </div>
+        <div class="bar-row">
+          <input id="TeachNeedleInput" type="text" class="grow" placeholder="目录/路径特征，如 wechat 或 appdata/local/xxx" bind="teachNeedle">
+          <input id="TeachNameInput" type="text" style="width: 170px;" placeholder="中文名称，如 某软件缓存" bind="teachName">
+          <select id="TeachCatSelect" style="width: 116px;"></select>
+          <select id="TeachSafetySelect" style="width: 116px;"></select>
+        </div>
+        <div class="bar-row">
+          <input id="TeachDescInput" type="text" class="grow" placeholder="一句话说明这是什么、能不能删" bind="teachDesc">
+          <button id="TeachSaveBtn" class="primary small" icon="check" @click="OnSaveTeachRule">保存并立即生效</button>
+        </div>
+      </panel>
+
+      <!-- 主内容区：左 65% 语义树图 + 右 35% 专注解读卡 -->
+      <div class="split-row">
+        <panel data-style="card" class="card col-tree">
+          <div class="bar-tight">
+            <div class="crumb-strip">
+              <template data-for="breadcrumbs">
+                <button class="tertiary tiny" @click="OnClickBreadcrumb" bind:text="Label"></button>
+              </template>
+            </div>
+            <button id="DrillUpBtn" class="tertiary small" icon="arrow-left" @click="OnDrillUp">上级</button>
+            <div class="badge-pill">
+              <label bind="cacheBadgeText"></label>
+            </div>
+          </div>
+          <chart id="TreemapChart" class="chart-box"></chart>
+          <label class="tiny hint" bind="scanSummaryText"></label>
+        </panel>
+
+        <panel data-style="card" class="card col-detail">
+          <label class="card-heading" bind="detailTitle"></label>
+          <label class="small secondary" bind="detailSubTitle"></label>
+          <div class="bar-tight">
+            <div id="DetailCatPill" class="pill-solid" style="background: #4F8FF7;">
+              <label class="tiny" style="color: #FFFFFF; font-weight: bold;" bind="detailCatText"></label>
+            </div>
+            <div id="DetailSafetyPill" class="pill-solid" style="background: #64748B;">
+              <label class="tiny" style="color: #FFFFFF; font-weight: bold;" bind="detailSafetyText"></label>
+            </div>
+          </div>
+
+          <div class="size-hero">
+            <label class="hero-num" bind="detailSizeBig"></label>
+            <label class="tiny hint" bind="detailShareText"></label>
+          </div>
+
+          <label class="tiny hint" style="margin-top: 2px;">这是什么？能不能动？</label>
+          <label class="small" wrap="true" bind="detailDesc"></label>
+          <div class="advice-callout">
+            <label class="small primary" style="font-weight: bold;" wrap="true" bind="detailAdvice"></label>
+          </div>
+
+          <div class="spacer"></div>
+          <divider></divider>
+
+          <label class="tiny hint">完整路径</label>
+          <div class="path-box" style="flex-grow: 0;">
+            <label class="tiny secondary" bind="detailPath"></label>
+          </div>
+
+          <div class="bar-tight">
+            <button id="OpenFolderBtn" class="secondary small grow" icon="folder" @click="OnOpenDetailFolder">打开目录</button>
+            <button id="DrillSelectedBtn" class="secondary small" style="width: 100px;" @click="OnDrillSelected">进入此目录</button>
+          </div>
+          <button id="InsightQuickCleanBtn" class="secondary primary" icon="trash" @click="OnInsightGoCleanup">去一键清理安全释放</button>
+          <button id="SendToMigrateBtn" class="primary" icon="upload" @click="OnMigrateSelected">转移到其他磁盘</button>
+          <label class="tiny hint" wrap="true" bind="detailActionFoot"></label>
+        </panel>
+      </div>
+    </div>
+
+    <!-- 页面 2：一键清理 -->
+    <div id="PageCleanup" class="page">
+      <div class="page-header">
+        <div class="page-heading">
+          <label class="page-title">垃圾清理</label>
+          <label class="tiny hint">点分类展开清理项。想逐个挑选旧缓存，请点「按文件挑选」。</label>
+        </div>
+        <button id="ManualToPlan" class="secondary small" @click="OnManualToPlan">按文件挑选</button>
+        <button id="AdvancedToggle" class="tertiary small" @click="ToggleAdvanced">系统工具</button>
+        <button id="DupScanBtn" class="secondary small" icon="search" @click="OnPickDupScan">选目录查重...</button>
+        <button id="ScanCleanBtn" class="primary" icon="refresh" @click="OnScanCleanup">开始体检</button>
+      </div>
+
+      <div class="scan-stack" id="ManualScanStatus"><label bind="manualScanText"></label><progress bind="manualScanPercent"></progress></div>
+      <alertbox type="info" text="初次使用建议「仅选旧缓存」。缓存会永久删除，移入回收站的文件仍占空间。"></alertbox>
+
+      <panel id="CleanConfirmBar" data-style="card" class="card confirm-card">
+        <label class="small" style="font-weight: bold;" wrap="true" bind="cleanConfirmText"></label>
+        <div class="bar-row">
+          <button id="ConfirmCleanBtn" class="primary small" icon="check" @click="OnConfirmRunCleanup">确认处理</button>
+          <button id="CancelCleanConfirmBtn" class="tertiary small" @click="OnCancelCleanupConfirm">再想想</button>
+        </div>
+      </panel>
+
+      <div id="WindowsTools" class="kpi-grid">
+        <panel data-style="card" class="card kpi-card">
+          <label class="tiny hint">休眠文件 (hiberfil.sys)</label>
+          <label class="kpi-val" bind="hiberSizeText"></label>
+          <button id="ToggleHiberBtn" class="secondary small align-left" @click="OnToggleHibernation">切换休眠开关</button>
+        </panel>
+        <panel data-style="card" class="card kpi-card">
+          <label class="tiny hint">系统组件存储 (DISM)</label>
+          <label class="kpi-val" bind="dismStatusText"></label>
+          <div class="bar-tight">
+            <button id="DismAnalyzeBtn" class="tertiary small" @click="OnDismAnalyze">分析</button>
+            <button id="DismCleanBtn" class="secondary small" @click="OnDismClean">清理</button>
+          </div>
+        </panel>
+        <panel data-style="card" class="card kpi-card">
+          <label class="tiny hint">WSL2 / Docker 虚拟磁盘</label>
+          <label class="kpi-val" bind="vhdxStatusText"></label>
+          <label class="tiny hint">稀疏镜像建议压缩或迁移</label>
+        </panel>
+        <panel data-style="card" class="card kpi-card">
+          <label class="tiny hint">第三方旧版驱动包</label>
+          <label class="kpi-val" bind="driverStatusText"></label>
+          <label class="tiny hint" bind="updateCacheText"></label>
+        </panel>
+      </div>
+
+      <panel data-style="card" class="card grow card-col" style="min-height: 0;">
+        <div class="bar-row">
+          <button id="SelectSafeBtn" class="secondary primary small" icon="check" @click="OnSelectSafeOnly">仅选旧缓存</button>
+          <button id="SelectAllBtn" class="tertiary small" @click="OnSelectAllCleanup">选全部可用项</button>
+          <button id="SelectNoneBtn" class="tertiary small" @click="OnSelectNoneCleanup">全不选</button>
+          <button id="FindCleanBtn" class="tertiary small" icon="search" @click="OnFindCleanup">查找</button>
+          <button id="StopCleanBtn" class="tertiary small" icon="stop" @click="OnCancelCleanup">停止</button>
+          <div class="spacer"></div>
+          <div class="badge-pill primary">
+            <label bind="cleanupTotalText"></label>
+          </div>
+          <button id="RunCleanBtn" class="error small" icon="trash" @click="OnRequestCleanupConfirm">预览清理</button>
+        </div>
+        <div class="bar-row">
+          <button id="ExpandRules" class="tertiary small" @click="OnExpandRules">全部展开</button>
+          <button id="CollapseRules" class="tertiary small" @click="OnCollapseRules">全部收起</button>
+          <label class="tiny hint grow" bind="cleanupResultText"></label>
+
+        </div>
+        <divider></divider>
+        <div id="CleanupGridHost" class="grid-host"></div>
+      </panel>
+    </div>
+
+    <!-- 页面 3：大文件整理 -->
+    <div id="PageLargeFiles" class="page">
+      <div class="page-header">
+        <div class="page-heading">
+          <label class="page-title">大文件整理</label>
+          <label class="tiny hint">先选扫描范围，再按大小和类型筛选。默认不勾选文件。</label>
+        </div>
+        <div class="badge-pill">
+          <label bind="largeRootText"></label>
+        </div>
+        <button id="PickLargeRootBtn" class="secondary small" icon="folder" @click="OnPickLargeRoot">选目录...</button>
+        <button id="StopLargeBtn" class="tertiary small" icon="stop" @click="OnCancelLargeScan">停止</button>
+        <button id="ScanLargeBtn" class="primary" icon="search" @click="OnScanLargeFiles">开始扫描</button>
+      </div>
+
+      <alertbox type="warning" text="想保留文件？点「分类移动」选择位置，视频、压缩包和安装包会分开存放。同盘整理不会释放空间。"></alertbox>
+
+      <panel id="LargeConfirmBar" data-style="card" class="card confirm-card">
+        <label class="small" style="font-weight: bold;" wrap="true" bind="largeConfirmText"></label>
+        <div class="bar-row">
+          <button id="ConfirmLargeRecycleBtn" class="primary small" icon="check" bind:text="largeAcceptText" @click="OnConfirmLargeRecycle">确认处理</button>
+          <button id="CancelLargeConfirmBtn" class="tertiary small" @click="OnCancelLargeConfirm">取消</button>
+        </div>
+      </panel>
+
+      <panel data-style="card" class="card grow card-col" style="min-height: 0;">
+        <div class="bar-row">
+          <div class="bar-tight">
+            <button id="LargeMin100Btn" class="secondary primary small" @click="OnSetLargeMin100">≥ 100 MB</button>
+            <button id="LargeMin500Btn" class="tertiary small" @click="OnSetLargeMin500">≥ 500 MB</button>
+            <button id="LargeMin1GBBtn" class="tertiary small" @click="OnSetLargeMin1GB">≥ 1 GB</button>
+          </div>
+          <div class="bar-tight">
+            <button id="LfFilterAllBtn" class="secondary primary small" @click="OnLargeFilterAll">全部</button>
+            <button id="LfFilterInstBtn" class="tertiary small" @click="OnLargeFilterInstaller">安装包/临时</button>
+            <button id="LfFilterVidBtn" class="tertiary small" @click="OnLargeFilterVideo">视频影音</button>
+            <button id="LfFilterArchBtn" class="tertiary small" @click="OnLargeFilterArchive">压缩包</button>
+            <button id="LfFilterProtBtn" class="tertiary small" @click="OnLargeFilterProtected">受保护资料</button>
+          </div>
+        </div>
+        <div class="bar-row">
+          <label class="tiny hint grow" bind="largeSummaryText"></label>
+          <button id="LfSelectSafeBtn" class="tertiary small" @click="OnSelectSafeLargeFiles">选安装包和日志</button>
+          <button id="LfMoveDBtn" class="secondary small" @click="OnMoveLargeToDrive">分类移动…</button>
+          <button id="LfRecycleBtn" class="error small" icon="trash" @click="OnRequestLargeRecycleConfirm" bind:text="trashButtonText">移入回收站</button>
+        </div>
+        <divider></divider>
+
+        <empty id="LargeEmptyState" class="grow" icon="archive" text="尚未扫描大文件" description="设置体积门槛后点击右上角「开始扫描」，查看占空间的视频、压缩包和安装包" :visible="largeEmpty"></empty>
+
+        <div id="LargeListBox" class="grid-host" :visible="largeHasRows"></div>
+      </panel>
+    </div>
+
+    <!-- 页面 4：空间搬家 -->
+    <div id="PageMigration" class="page">
+      <div class="page-header">
+        <div class="page-heading">
+          <label class="page-title">文件夹搬家</label>
+          <label class="tiny hint">选原文件夹 → 选新位置 → 核对后搬家</label>
+        </div>
+
+        <button id="StopMigMeasureBtn" class="tertiary small" icon="stop" @click="OnStopMeasureMigration">停止统计</button>
+        <button id="MeasureMigBtn" class="secondary primary small" icon="chart-bar" @click="OnMeasureMigrationSizes">统计目录体积</button>
+      </div>
+
+      <label class="small" wrap="true" bind="migStatusText"></label>
+      <panel id="MigConfirmBar" data-style="card" class="card confirm-card">
+        <label class="small" wrap="true" bind="migConfirmText"></label>
+        <div class="bar-row">
+          <button class="primary small" id="AcceptMigration" bind:text="migrationAcceptText" @click="OnReviewAccept">确认执行</button>
+          <button class="tertiary small" id="CancelMigrationReview" @click="ResetMigrationReview">返回检查</button>
+        </div>
+      </panel>
+
+      <!-- 迁移前占用程序检测与一键关闭提示条 -->
+      <panel id="MigProcessAlertBar" data-style="card" class="card confirm-card">
+        <label class="small" style="font-weight: bold;" wrap="true" bind="migProcAlertText"></label>
+        <div class="bar-row">
+          <button id="MigCloseAndRunBtn" class="primary small" icon="play" @click="OnMigCloseAndRun">请求退出并检查</button>
+          <button id="MigCloseOnlyBtn" class="secondary small" icon="stop" @click="OnMigCloseOnly">仅关闭占用程序</button>
+          <button id="MigRecheckProcBtn" class="tertiary small" icon="refresh" @click="OnMigPreflight">我已手动关闭，重新检测</button>
+          <button id="MigDismissProcBtn" class="tertiary small" @click="OnMigDismissProcAlert">暂不处理</button>
+        </div>
+      </panel>
+
+      <panel data-style="card" class="card card-col">
+        <div class="bar-row">
+          <label class="small" style="width: 92px; font-weight: bold; flex-shrink: 0;">1. 从这里搬</label>
+          <div class="path-box">
+            <label class="small" wrap="true" bind="migSrcDisplay"></label>
+          </div>
+          <button id="PickMigSrcBtn" class="secondary small" icon="folder" style="flex-shrink: 0;" @click="OnPickMigSrcFolder">选文件夹…</button>
+        </div>
+        <div class="bar-row">
+          <label class="small" style="width: 92px; font-weight: bold; flex-shrink: 0;">2. 搬到这里</label>
+          <div class="path-box">
+            <label class="small" wrap="true" bind="migDstDisplay"></label>
+          </div>
+          <button id="PickMigDstBtn" class="secondary small" icon="folder" style="flex-shrink: 0;" @click="OnPickMigDstFolder">更改目标...</button>
+        </div>
+        <div class="bar-row">
+          <label class="tiny hint" style="width: 92px; flex-shrink: 0;">其他位置</label>
+          <div class="drive-strip grow">
+            <template data-for="targetDriveCards">
+              <div class="bar-tight">
+                <button class="secondary small" @click="OnSelectTargetDrive" bind:text="Title"></button>
+                <label class="tiny hint" bind="FreeText"></label>
+              </div>
+            </template>
+          </div>
+        </div>
+        <div class="bar-row">
+          <label class="tiny hint grow" bind="migStrategyDisplay"></label>
+          <button id="MigPreflightBtn" class="tertiary small" @click="OnMigPreflight">检查能否搬家</button>
+          <button id="MigCancelBtn" class="tertiary small" @click="OnMigCancel">取消搬家</button>
+          <button id="MigExecuteBtn" class="primary" icon="upload" @click="OnMigExecute">预览搬家</button>
+        </div>
+        <progress id="MigProgressBar" bind="migProgressPct"></progress>
+      </panel>
+
+      <div class="split-row">
+        <panel data-style="card" class="card col-main">
+          <label class="small" style="font-weight: bold;">常用文件夹 · 点「选用」填入路径</label>
+          <divider></divider>
+          <div id="CandidatesGridHost" class="grid-host"></div>
+        </panel>
+
+        <panel data-style="card" class="card col-side">
+          <label class="small" style="font-weight: bold;">搬家记录 · 可迁回</label>
+          <divider></divider>
+          <empty id="LedgerEmptyState" class="grow" icon="folder" text="暂无搬家记录" description="搬家后可在这里查看位置和迁回" :visible="ledgerEmpty"></empty>
+          <div id="LedgerListBox" class="grid-host" :visible="ledgerHasRows"></div>
+        </panel>
+      </div>
+    </div>
+
+    <!-- 页面 5：启动管理 -->
+    <div id="PageStartup" class="page">
+      <div class="page-header">
+        <div class="page-heading">
+          <label class="page-title">启动管理</label>
+          <label class="tiny hint">识别可安全暂停的自启程序，系统与安全驱动已自动锁定防误删</label>
+        </div>
+        <div class="badge-pill">
+          <label bind="startupSummaryText"></label>
+        </div>
+        <button id="AuditFilterSuggestBtn" class="tertiary small" @click="OnFilterStartupSuggest">仅看建议暂停</button>
+        <button id="FilterStartupBtn" class="tertiary small" @click="OnToggleStartupFilter" bind:text="startupFilterBtnText"></button>
+        <button id="RefreshStartupBtn" class="primary" icon="refresh" @click="OnRefreshAudit">刷新列表</button>
+      </div>
+
+      <alertbox type="info" text="优先「暂停」标有「建议暂停」的软件即可加速开机；暂停随时可恢复，删除前会自动备份注册表。"></alertbox>
+
+      <panel id="StartupConfirmBar" data-style="card" class="card confirm-card">
+        <label class="small" style="font-weight: bold;" wrap="true" bind="startupConfirmText"></label>
+        <div class="bar-row">
+          <button id="ConfirmStartupDelBtn" class="primary small" icon="trash" @click="OnConfirmDeleteStartup">确认删除自启入口</button>
+          <button id="CancelStartupDelBtn" class="tertiary small" @click="OnCancelDeleteStartup">取消</button>
+        </div>
+      </panel>
+
+      <panel data-style="card" class="card grow card-col" style="min-height: 0;">
+        <div id="StartupGridHost" class="grid-host"></div>
+      </panel>
+    </div>
+
+    <!-- 页面 6：内存体检 -->
+    <div id="PageMemory" class="page">
+      <div class="page-header">
+        <div class="page-heading">
+          <label class="page-title">内存体检</label>
+          <label class="tiny hint">同名多进程自动归组统计，快速定位后台内存大户与页面文件状态</label>
+        </div>
+        <div class="badge-pill">
+          <label bind="memorySummaryText"></label>
+        </div>
+        <button id="RefreshMemoryBtn" class="primary" icon="refresh" @click="OnRefreshAudit">重新采样</button>
+      </div>
+
+      <alertbox type="info" text="虚拟内存 (pagefile.sys) 建议保持「系统自动管理」，可兼顾运行稳定性与磁盘空间占用。"></alertbox>
+
+      <div class="kpi-grid-3">
+        <panel data-style="card" class="card kpi-card">
+          <label class="tiny hint">物理内存占用</label>
+          <label class="kpi-val" bind="memUsageText"></label>
+          <progress bind="memUsagePct"></progress>
+        </panel>
+        <panel data-style="card" class="card kpi-card">
+          <label class="tiny hint">虚拟内存 (Pagefile) 配置</label>
+          <label class="small" wrap="true" bind="pagefileCfgText"></label>
+        </panel>
+        <panel data-style="card" class="card kpi-card">
+          <label class="tiny hint">活动页面文件与诊断</label>
+          <label class="small" wrap="true" bind="pagefileActiveText"></label>
+        </panel>
+      </div>
+
+      <panel data-style="card" class="card grow card-col" style="min-height: 0;">
+        <label class="small" style="font-weight: bold;">应用内存占用 Top 20（按物理工作集降序，同名进程自动归组）</label>
+        <divider></divider>
+        <div id="MemoryGridHost" class="grid-host"></div>
+      </panel>
+    </div>
+
+    <div class="status-bar">
+      <div class="status-dot"></div>
+      <label id="GlobalStatus" class="tiny secondary grow" bind="globalStatus"></label>
+    </div>
+
+  </div>
+
+</body>
+</html>

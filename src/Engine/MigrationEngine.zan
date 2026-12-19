@@ -1,0 +1,1218 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Zan.Json;
+using Zan.Desktop.Management;
+using System.Threading;
+using DiskButler.Models;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+// 磁盘空间搬家引擎：
+// 1. 向导式高收益目标探测（桌面/文档/下载/视频走官方 KnownFolder、Cargo/Gradle/Ollama/HF 走环境变量、微信/QQ/VSCode 走事务 Junction）；
+//    macOS / Linux 没有 KnownFolder 与用户环境变量，候选目标一律走“复制 + 原位置留符号链接”（见 MigrationEngine.Posix.zan）；
+// 2. 搬家前运行进程锁检测 + 稀疏文件(VHDX)警示 + 云占位符拦截；
+// 3. 支持断点续传状态文件 (.diskbutler-transfer-state.json) + 全量结构大小校验 + 失败自动回滚；
+// 4. 持久化迁移台账 (migration-ledger.json)：健康巡检 + 一键迁回原盘 + 断链修复。
+public partial class MigrationEngine {
+    public static string LedgerPath() {
+        return PlatformPaths.Combine(DiskScanner.AppDataDir(), "migration-ledger.json");
+    }
+
+    // 发现常见的高收益搬家目标（完整含体积统计）
+    public static List<MigrationCandidate> DiscoverCandidates() {
+        List<MigrationCandidate> list = MigrationEngine.DiscoverCandidatesMetadata();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].exists && !list[i].alreadyMigrated) {
+                list[i].sizeBytes = MigrationEngine.MeasureDirSize(list[i].sourcePath);
+            }
+        }
+        return list;
+    }
+
+    // 毫秒级发现高收益目标元数据（不递归体积，便于 UI 立即上屏后逐项异步算大小）
+    public static List<MigrationCandidate> DiscoverCandidatesMetadata() {
+        List<MigrationCandidate> list = new List<MigrationCandidate>();
+        #if WINDOWS
+        string userProf = Interop.EnvVar("USERPROFILE");
+        string local = Interop.EnvVar("LOCALAPPDATA");
+        string roaming = Interop.EnvVar("APPDATA");
+
+        // 1. KnownFolders（官方重定向）
+        MigrationEngine.AddKnownCandidate(list, "kf-downloads", "下载文件夹 (Downloads)", "downloads", "浏览器下载安装包与文件大户");
+        MigrationEngine.AddKnownCandidate(list, "kf-documents", "文档文件夹 (Documents)", "documents", "办公文档及大量软件/游戏默认存档目录");
+        MigrationEngine.AddKnownCandidate(list, "kf-desktop", "桌面文件夹 (Desktop)", "desktop", "桌面文件直接占 C 盘，官方重定向最安全");
+        MigrationEngine.AddKnownCandidate(list, "kf-videos", "视频文件夹 (Videos)", "videos", "录屏、影视与剪辑导出默认目录");
+
+        // 2. 聊天软件（事务 Junction）
+        if (userProf != "") {
+            MigrationEngine.AddDirCandidate(list, "wechat-files", "微信聊天记录 (WeChat Files)",
+                userProf + "\\Documents\\WeChat Files", "junction", "", "wechat",
+                "迁移微信历史消息、图片与文件，原路径保持透明兼容");
+            MigrationEngine.AddDirCandidate(list, "xwechat-files", "新版微信数据 (xwechat_files)",
+                userProf + "\\Documents\\xwechat_files", "junction", "", "weixin",
+                "微信 4.x 聊天与媒体目录");
+            MigrationEngine.AddDirCandidate(list, "qq-files", "QQ 聊天记录 (Tencent Files)",
+                userProf + "\\Documents\\Tencent Files", "junction", "", "qq",
+                "迁移 QQ 历史聊天与接收文件");
+            MigrationEngine.AddDirCandidate(list, "vscode-ext", "VS Code 插件目录",
+                userProf + "\\.vscode\\extensions", "junction", "", "code",
+                "迁移编辑器扩展包");
+        }
+
+        // 3. 开发 / AI 工具链（环境变量 + 数据搬迁）
+        if (userProf != "") {
+            MigrationEngine.AddDirCandidate(list, "env-cargo", "Rust Cargo 仓库 (.cargo)",
+                userProf + "\\.cargo", "env_var", "CARGO_HOME", "cargo",
+                "迁移后自动设置用户环境变量 CARGO_HOME");
+            MigrationEngine.AddDirCandidate(list, "env-gradle", "Gradle 构建缓存 (.gradle)",
+                userProf + "\\.gradle", "env_var", "GRADLE_USER_HOME", "java",
+                "迁移后自动设置用户环境变量 GRADLE_USER_HOME");
+            MigrationEngine.AddDirCandidate(list, "env-ollama", "Ollama 大模型权重 (.ollama)",
+                userProf + "\\.ollama\\models", "env_var", "OLLAMA_MODELS", "ollama",
+                "迁移数十 GB 本地大模型并自动写入 OLLAMA_MODELS");
+            MigrationEngine.AddDirCandidate(list, "env-hf", "HuggingFace 模型缓存",
+                userProf + "\\.cache\\huggingface", "env_var", "HF_HOME", "python",
+                "迁移 AI 模型权重并自动写入 HF_HOME");
+        }
+        if (local != "") {
+            MigrationEngine.AddDirCandidate(list, "npm-cache", "npm 全局缓存",
+                local + "\\npm-cache", "junction", "", "node",
+                "迁移 Node.js npm 缓存");
+        }
+        if (roaming != "") {
+            MigrationEngine.AddDirCandidate(list, "npm-roaming", "npm Roaming 缓存",
+                roaming + "\\npm-cache", "junction", "", "node",
+                "迁移 Node.js npm 缓存");
+        }
+        #else
+        MigrationEngine.DiscoverPosixCandidates(list);
+        #endif
+
+        return list;
+    }
+
+    private static void AddKnownCandidate(List<MigrationCandidate> list, string id, string name, string kfKey, string note) {
+        string current = PlatformProcess.GetUserFolderPath(kfKey);
+        if (current == "") { return; }
+        MigrationCandidate c = new MigrationCandidate();
+        c.id = id;
+        c.name = name;
+        c.sourcePath = current;
+        c.strategy = "known_folder";
+        c.envKey = kfKey;
+        c.note = note;
+        c.exists = Directory.Exists(current);
+        c.alreadyMigrated = !PlatformFs.IsOnSystemVolume(current);
+        list.Add(c);
+    }
+
+    private static void AddDirCandidate(
+        List<MigrationCandidate> list,
+        string id, string name, string path, string strategy,
+        string envKey, string procHint, string note) {
+        if (!Directory.Exists(path)) { return; }
+        MigrationCandidate c = new MigrationCandidate();
+        c.id = id;
+        c.name = name;
+        c.sourcePath = path;
+        c.strategy = strategy;
+        c.envKey = envKey;
+        c.processHint = procHint;
+        c.note = note;
+        c.exists = true;
+        int attrs = PlatformFs.GetFileAttrs(path);
+        c.alreadyMigrated = attrs != -1 && (attrs & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0;
+        list.Add(c);
+    }
+
+    public static long MeasureDirSize(string dirPath) {
+        return MigrationEngine.MeasureDirSize(dirPath, null);
+    }
+
+    public static long MeasureDirSize(string dirPath, CancellationToken token) {
+        if (!Directory.Exists(dirPath)) { return 0L; }
+        int da = PlatformFs.GetFileAttrs(dirPath);
+        if (da != -1 && (da & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) { return 0L; }
+        long[] bf = new long[2];
+        PlatformFs.FastMeasureSubtreeParallel(dirPath, 0L, 4, token, bf);
+        return bf[0];
+    }
+
+    // 4 线程并行统计推荐迁移目标体积，逐项回调给 UI
+    public static void MeasureCandidatesParallel(
+        List<MigrationCandidate> cands,
+        CancellationToken token,
+        Action<int, long> onSized) {
+        int total = cands.Count;
+        if (total == 0) { return; }
+        int workers = total < 4 ? total : 4;
+        object qSync = new object();
+        int[] qState = new int[2];
+        qState[0] = 0;
+        qState[1] = workers;
+
+        ThreadStart worker = () => {
+            while (true) {
+                int idx = -1;
+                lock (qSync) {
+                    if (qState[0] < total) {
+                        idx = qState[0];
+                        qState[0] = qState[0] + 1;
+                    }
+                }
+                if (idx < 0) { break; }
+                if (token != null && token.IsCancellationRequested) { break; }
+                MigrationCandidate c = cands[idx];
+                if (c.exists && !c.alreadyMigrated) {
+                    long sz = MigrationEngine.MeasureDirSize(c.sourcePath, token);
+                    c.sizeBytes = sz;
+                    if (onSized != null && (token == null || !token.IsCancellationRequested)) {
+                        onSized(idx, sz);
+                    }
+                }
+            }
+            lock (qSync) { qState[1] = qState[1] - 1; }
+        };
+        for (int w = 0; w < workers; w = w + 1) {
+            if (!Thread.Start(worker)) { worker(); }
+        }
+        while (true) {
+            int rem = 0;
+            lock (qSync) { rem = qState[1]; }
+            if (rem <= 0) { break; }
+            Thread.Sleep(10);
+        }
+    }
+
+    private static long EstimateDirSize(string dirPath) {
+        if (!Directory.Exists(dirPath)) { return 0; }
+        int da = PlatformFs.GetFileAttrs(dirPath);
+        if (da != -1 && (da & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) { return 0; }
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        PlatformFs.FastListDir(dirPath, names, sizes, attrs, ticks);
+        long total = 0;
+        string prefix = PlatformPaths.Prefix(dirPath);
+        for (int i = 0; i < names.Count; i = i + 1) {
+            if ((attrs[i] & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                if ((attrs[i] & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                    total = total + MigrationEngine.EstimateDirSize(prefix + names[i]);
+                }
+            } else {
+                total = total + sizes[i];
+            }
+        }
+        return total;
+    }
+
+    // 路径安全黑名单校验（严禁系统核心目录与卷根目录）
+    public static string BlockedSourceReason(string src) {
+        if (src == null || src.Trim() == "") { return "源路径不能为空"; }
+        if (!PlatformFs.PlainPath(src)) { return "请选择真实的子文件夹，不能包含链接、相对路径或磁盘根目录"; }
+        string s = CleanupEngine.NormalizeWinPath(src);
+        #if WINDOWS
+        if (s.Length <= 3 && s.Contains(":")) { return "禁止迁移整个磁盘根目录"; }
+        if (!Directory.Exists(s)) { return "源目录不存在：" + s; }
+
+        int attrs = PlatformFs.GetFileAttrs(s);
+        if (attrs != -1 && (attrs & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) {
+            return "源目录本身已经是联接点或符号链接，无需重复迁移";
+        }
+
+        string lower = s.ToLower();
+        if (lower == PlatformPaths.HomeDir().ToLower() || LargeFileEngine.IsProtectedSystemPath(s)) {
+            return "请勿移动整个用户目录或系统文件夹，请选择其中的个人资料文件夹";
+        }
+        // 禁止直接迁移的顶级/系统名
+        if (lower.EndsWith("\\windows") || lower.EndsWith("\\program files")
+            || lower.EndsWith("\\program files (x86)") || lower.EndsWith("\\programdata")
+            || lower.EndsWith("\\appdata") || lower.EndsWith("\\users")
+            || lower.EndsWith("\\system volume information") || lower.EndsWith("\\$recycle.bin")) {
+            return "出于系统安全考虑，禁止直接迁移该系统核心根目录（请选择其下具体软件子目录）";
+        }
+        if (lower.Contains("\\windows\\")) { return "禁止迁移 Windows 系统内部目录"; }
+        return "";
+        #else
+        return MigrationEngine.PosixBlockedSourceReason(s);
+        #endif
+    }
+
+    // 迁移前预检（含安全检查、空间、稀疏文件、云占位符、运行进程锁）
+    public static MigrationPlan Preflight(string sourcePath, string targetParentOrDir, string strategy, string processHint) {
+        MigrationPlan plan = new MigrationPlan();
+        string src = CleanupEngine.NormalizeWinPath(sourcePath);
+        string dst = CleanupEngine.NormalizeWinPath(targetParentOrDir);
+
+        plan.sourcePath = src;
+        plan.targetPath = dst;
+        plan.strategy = strategy == "" ? "junction" : strategy;
+
+        if (!PlatformFs.PlainPath(sourcePath) || !PlatformFs.PlainPath(targetParentOrDir)) {
+            plan.reason = "请选择完整路径，避开根目录、快捷链接和相对路径"; return plan;
+        }
+        if (plan.strategy != "junction" && plan.strategy != "env_var" && plan.strategy != "known_folder") {
+            plan.reason = "不支持这种搬家方式"; return plan;
+        }
+        #if !WINDOWS
+        if (plan.strategy != "junction") { plan.reason = "当前系统仅支持保留原路径链接的搬家方式"; return plan; }
+        #endif
+        string blocked = MigrationEngine.BlockedSourceReason(src);
+        if (blocked != "") { plan.reason = blocked; return plan; }
+        #if WINDOWS
+        if (dst == "" || dst.Length < 3 || dst[1] != ':') { plan.reason = "目标路径格式无效"; return plan; }
+        #else
+        if (dst == "" || !dst.StartsWith("/")) { plan.reason = "目标路径格式无效"; return plan; }
+        if (dst == src || dst.StartsWith(src + "/") || src.StartsWith(dst + "/")) {
+            plan.reason = "源目录与目标目录互相包含，请把目标选在源目录之外";
+            return plan;
+        }
+        #endif
+
+        string srcDrive = PlatformFs.VolumeRootOf(src);
+        string dstDrive = PlatformFs.VolumeRootOf(dst);
+        // 卷的口语名：Windows 是 "C:" 这样的盘符，macOS / Linux 是挂载点
+        string srcLabel = PlatformPaths.TrimDir(srcDrive);
+        string dstLabel = PlatformPaths.TrimDir(dstDrive);
+        if (srcDrive == "" || dstDrive == "") { plan.reason = "无法确定源目录或目标目录所在的卷"; return plan; }
+        if (srcDrive == dstDrive) {
+            #if WINDOWS
+            plan.reason = "源目录与目标目录位于同一磁盘（" + srcLabel + "），跨盘迁移才能释放 C 盘空间";
+            #else
+            plan.reason = "源目录与目标目录位于同一个卷（" + srcLabel + "），迁移到另一个卷才能释放本卷空间";
+            #endif
+            return plan;
+        }
+        if (LargeFileEngine.IsProtectedSystemPath(dst) || PlatformFs.IsMountPoint(dst) || !MigrationEngine.DestinationAvailable(src, dst)) {
+            plan.reason = "目标已被占用。请换一个空文件夹，已有内容不会被覆盖"; return plan;
+        }
+        if (plan.strategy == "junction" && !PlatformFs.VolumeSupportsLinks(srcDrive)) {
+            #if WINDOWS
+            plan.reason = "源磁盘不是 NTFS 文件系统，无法创建 Junction";
+            #else
+            plan.reason = "源卷的文件系统不支持创建符号链接，搬家后原路径无法保持可用";
+            #endif
+            return plan;
+        }
+        if (!PlatformFs.IsFixedVolume(dstDrive)) {
+            #if WINDOWS
+            plan.reason = "目标盘 " + dstLabel + " 不是本地固定磁盘（拔出移动盘会导致软件崩溃）";
+            #else
+            plan.reason = "目标卷 " + dstLabel + " 不是本地固定卷（拔出移动盘会导致软件崩溃）";
+            #endif
+            return plan;
+        }
+
+        #if !WINDOWS
+        if (!PlatformFs.CanReceiveMigration(src, dst)) {
+            plan.reason = "请选择另一块磁盘上有写入权限的文件夹。当前目标可能只读或与原位置共用空间";
+            return plan;
+        }
+        #endif
+        // 检查目标盘剩余空间
+        DiskUsage dstUsage = PlatformFs.VolumeUsage(dstDrive);
+        plan.targetFreeBytes = dstUsage.availBytes;
+
+        // 遍历统计体积、稀疏文件与云占位符
+        MigrationEngine.InspectSourceTree(src, plan);
+        if (plan.reason != "") { return plan; }
+        if (plan.fileCount == 0 && plan.sourceBytes == 0) {
+            plan.reason = "源目录为空，无需迁移";
+            return plan;
+        }
+        if (plan.hasCloudPlaceholder) {
+            plan.reason = "检测到未下载到本地的云盘占位符文件（OneDrive/云盘按需文件），请先在资源管理器设为「始终保留在此设备上」";
+            return plan;
+        }
+        if (plan.targetFreeBytes <= plan.sourceBytes + 104857600L) {
+            plan.reason = "目标盘可用空间不足（需要至少保留 100MB 余量）";
+            return plan;
+        }
+
+        // 检测可能占用该目录的运行中进程（关联程序名 + Restart Manager 文件锁）
+        MigrationEngine.DetectRunningProcesses(src, processHint, plan);
+        if (plan.runningProcesses.Count > 0) {
+            string joined = "";
+            int showCnt = plan.runningProcesses.Count < 4 ? plan.runningProcesses.Count : 4;
+            for (int i = 0; i < showCnt; i = i + 1) {
+                if (i > 0) { joined = joined + "、"; }
+                joined = joined + plan.runningProcesses[i];
+            }
+            if (plan.runningProcesses.Count > showCnt) {
+                joined = joined + " 等 " + Convert.ToString(plan.runningProcesses.Count) + " 个程序";
+            }
+            plan.reason = "检测到程序正在运行：" + joined + "，请先关闭后再迁移，防止数据写坏或被锁";
+            return plan;
+        }
+
+        plan.ok = true;
+        return plan;
+    }
+
+    private static void InspectSourceTree(string dir, MigrationPlan plan) {
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        if (!PlatformFs.FastListDir(dir, names, sizes, attrs, ticks)) { plan.reason = "无法读取文件夹：" + dir; return; }
+        string prefix = PlatformPaths.Prefix(dir);
+        for (int i = 0; i < names.Count; i = i + 1) {
+            if (plan.reason != "") { return; }
+            int a = attrs[i];
+            string p = prefix + names[i];
+            if ((a & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) {
+                #if !WINDOWS
+                if (PlatformFs.GetLinkTarget(p) != "") { continue; }
+                #endif
+                plan.reason = "含挂载点、云文件或无法复制的链接：" + p; return;
+            }
+            if ((a & PlatformFs.FILE_ATTR_DEVICE) != 0) { continue; }
+            if ((a & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                if ((a & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                    MigrationEngine.InspectSourceTree(p, plan);
+                }
+            } else {
+                if ((a & PlatformFs.FILE_ATTR_RECALL_ON_OPEN) != 0 || (a & PlatformFs.FILE_ATTR_RECALL_ON_DATA_ACCESS) != 0) {
+                    plan.hasCloudPlaceholder = true;
+                }
+                if ((a & PlatformFs.FILE_ATTR_SPARSE_FILE) != 0) {
+                    plan.sparseFileCount = plan.sparseFileCount + 1;
+                    plan.sourceBytes = plan.sourceBytes + sizes[i]; // 目标文件系统可能将稀疏区全部展开
+                } else {
+                    plan.sourceBytes = plan.sourceBytes + sizes[i];
+                }
+                plan.fileCount = plan.fileCount + 1;
+            }
+        }
+    }
+
+    // 根据路径与候选提示自动推导可能读写该目录的精确进程名列表（小写 .exe 名）
+    public static List<string> InferProcessTargets(string src, string procHint) {
+        List<string> targets = new List<string>();
+        string h = procHint == null ? "" : procHint.Trim().ToLower();
+        if (h != "") {
+            List<string> parts = h.Split("|");
+            for (int i = 0; i < parts.Count; i = i + 1) {
+                string t = parts[i].Trim();
+                if (t == "") { continue; }
+                if (t == "wechat") {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("wechat"));
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("wechatappex"));
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("weixin"));
+                } else if (t == "weixin") {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("weixin"));
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("wechat"));
+                } else if (t == "qq") {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("qq"));
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("tim"));
+                } else if (t == "code") {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("code"));
+                } else if (t == "cargo") {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("cargo"));
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("rustc"));
+                } else if (t == "java") {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("java"));
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("javaw"));
+                } else if (t == "ollama") {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("ollama"));
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("ollama app"));
+                } else if (t == "node") {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("node"));
+                } else if (t == "python") {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("python"));
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("pythonw"));
+                } else {
+                    MigrationEngine.AddUnique(targets, MigrationEngine.ProcName(t));
+                }
+            }
+        }
+
+        string p = src == null ? "" : src.Replace("\\", "/").ToLower();
+        if (p.Contains("/wechat files") || p.Contains("/xwechat_files") || p.Contains("/tencent/wechat")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("wechat"));
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("wechatappex"));
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("weixin"));
+        }
+        if (p.Contains("/tencent files") || p.Contains("/tencent/qq")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("qq"));
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("tim"));
+        }
+        if (p.Contains("/.vscode")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("code"));
+        }
+        if (p.Contains("/.ollama")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("ollama"));
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("ollama app"));
+        }
+        if (p.Contains("/.gradle")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("java"));
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("javaw"));
+        }
+        if (p.Contains("/.cargo")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("cargo"));
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("rustc"));
+        }
+        if (p.Contains("/dingtalk")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("dingtalk"));
+        }
+        if (p.Contains("/feishu")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("feishu"));
+        }
+        if (p.Contains("/docker")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("docker desktop"));
+        }
+        if (p.Contains("/jianyingpro")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("jianyingpro"));
+        }
+        if (p.Contains("/cloudmusic")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("cloudmusic"));
+        }
+        if (p.Contains("/baidunetdisk")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("baidunetdisk"));
+        }
+        if (p.Contains("/google/chrome")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("chrome"));
+        }
+        if (p.Contains("/microsoft/edge")) {
+            MigrationEngine.AddUnique(targets, MigrationEngine.ProcName("msedge"));
+        }
+        #if !WINDOWS
+        // 这几个程序在 macOS / Linux 上的进程名与 Windows 版不同
+        if (p.Contains("/chrome")) { MigrationEngine.AddUnique(targets, "google chrome"); }
+        if (p.Contains("/cloudmusic") || p.Contains("/netease")) { MigrationEngine.AddUnique(targets, "netease-cloud-music"); }
+        if (p.Contains("/docker")) { MigrationEngine.AddUnique(targets, "com.docker.backend"); }
+        #endif
+        return targets;
+    }
+
+    private static void AddUnique(List<string> list, string val) {
+        if (!list.Contains(val)) { list.Add(val); }
+    }
+
+    // 进程可执行文件名：Windows 带 .exe 扩展名，macOS / Linux 没有
+    private static string ProcName(string exeBase) {
+        #if WINDOWS
+        return exeBase.EndsWith(".exe") ? exeBase : (exeBase + ".exe");
+        #else
+        return exeBase.ToLower().EndsWith(".exe") ? exeBase.Substring(0, exeBase.Length - 4) : exeBase;
+        #endif
+    }
+
+    // 进程名列表里可能是完整路径（macOS 的 ps 输出可执行文件路径），比较时只取最后一段
+    private static string LeafName(string nameOrPath) {
+        if (nameOrPath == null) { return ""; }
+        int cut = -1;
+        for (int i = 0; i < nameOrPath.Length; i = i + 1) {
+            int c = nameOrPath[i] & 255;
+            if (c == 47 || c == 92) { cut = i; }
+        }
+        return cut < 0 ? nameOrPath : nameOrPath.Substring(cut + 1);
+    }
+
+    private static void DetectRunningProcesses(string src, string procHint, MigrationPlan plan) {
+        List<int> pids = new List<int>();
+        List<string> pnames = new List<string>();
+        PlatformProcess.ListRunningProcesses(pids, pnames);
+        int selfPid = PlatformProcess.CurrentPid();
+        List<string> targetExes = MigrationEngine.InferProcessTargets(src, procHint);
+        string srcNorm = PlatformPaths.Prefix(CleanupEngine.NormalizeWinPath(src));
+        #if !LINUX
+        srcNorm = srcNorm.ToLower(); // Windows 与 macOS 的默认文件系统不区分大小写
+        #endif
+
+        for (int i = 0; i < pnames.Count; i = i + 1) {
+            int pid = pids[i];
+            if (pid <= 4 || pid == selfPid) { continue; }
+            string rawName = MigrationEngine.LeafName(pnames[i]);
+            string pname = rawName.ToLower();
+            bool matched = targetExes.Contains(pname);
+            if (!matched && !PlatformProcess.IsProtectedSystemProcess(pname)) {
+                #if WINDOWS
+                string exePath = PlatformProcess.GetProcessExePath(pid).Replace("/", "\\").ToLower();
+                #elif MACOS
+                string exePath = PlatformProcess.GetProcessExePath(pid).ToLower();
+                #else
+                string exePath = PlatformProcess.GetProcessExePath(pid);
+                #endif
+                if (exePath != "" && exePath.StartsWith(srcNorm)) {
+                    matched = true;
+                }
+            }
+            if (matched) {
+                if (!plan.runningProcesses.Contains(rawName)) {
+                    plan.runningProcesses.Add(rawName);
+                }
+                if (!PlatformProcess.IsProtectedSystemProcess(pname) && !plan.runningProcessPids.Contains(pid)) {
+                    plan.runningProcessPids.Add(pid);
+                }
+            }
+        }
+
+        // 同时用 Restart Manager 抽查目录下前 24 个文件是否被真实锁定
+        List<string> sampleFiles = new List<string>();
+        MigrationEngine.SampleFiles(src, sampleFiles, 24);
+        if (sampleFiles.Count > 0) {
+            List<LockHolder> holders = PlatformFs.FindLockingProcesses(sampleFiles);
+            for (int i = 0; i < holders.Count; i = i + 1) {
+                int hPid = holders[i].pid;
+                if (hPid <= 4 || hPid == selfPid) { continue; }
+                string label = holders[i].appName != "" ? holders[i].appName : ("PID " + Convert.ToString(hPid));
+                if (!plan.runningProcesses.Contains(label)) {
+                    plan.runningProcesses.Add(label);
+                }
+                string exePath = PlatformProcess.GetProcessExePath(hPid);
+                string checkName = exePath != "" ? exePath : label;
+                if (!PlatformProcess.IsProtectedSystemProcess(checkName) && !plan.runningProcessPids.Contains(hPid)) {
+                    plan.runningProcessPids.Add(hPid);
+                }
+            }
+        }
+        // macOS 没有不丢数据的自动关闭方式（信号会让应用来不及保存），只能由用户手动退出
+        #if MACOS
+        plan.canAutoClose = false;
+        #else
+        plan.canAutoClose = plan.runningProcessPids.Count > 0;
+        #endif
+    }
+
+    // 一键安全关闭阻碍迁移的非系统进程（仅发出正常退出请求，超时后由用户处理）
+    public static ProcessCloseReport CloseBlockingProcesses(List<int> pids, int graceMs) {
+        ProcessCloseReport rep = new ProcessCloseReport();
+        if (pids == null || pids.Count == 0) {
+            rep.message = "没有需要关闭的用户进程";
+            return rep;
+        }
+        int selfPid = PlatformProcess.CurrentPid();
+        // 第一阶段：先向所有可关闭目标广播 WM_CLOSE，给所有窗口同时落盘退出的机会
+        List<int> closable = new List<int>();
+        for (int i = 0; i < pids.Count; i = i + 1) {
+            int pid = pids[i];
+            if (pid <= 4 || pid == selfPid) {
+                rep.skippedProtectedCount = rep.skippedProtectedCount + 1;
+                continue;
+            }
+            string exe = PlatformProcess.GetProcessExePath(pid);
+            if (exe != "" && PlatformProcess.IsProtectedSystemProcess(exe)) {
+                rep.skippedProtectedCount = rep.skippedProtectedCount + 1;
+                continue;
+            }
+            if (!closable.Contains(pid)) {
+                closable.Add(pid);
+                PlatformProcess.SendCloseRequest(pid);
+            }
+        }
+        if (closable.Count == 0) {
+            rep.message = "检测到均为系统保护进程，无法自动关闭，请手动退出相关窗口后重试";
+            return rep;
+        }
+
+        // 第二阶段：逐个等待退出，超时仍有占用则中止搬家
+        int perWait = graceMs > 300 ? graceMs : 1500;
+        for (int i = 0; i < closable.Count; i = i + 1) {
+            int pid = closable[i];
+            if (!PlatformProcess.IsProcessAlive(pid)) {
+                rep.closedCount = rep.closedCount + 1;
+                continue;
+            }
+            bool ok = PlatformProcess.GracefulCloseProcess(pid, i == 0 ? perWait : 400, false);
+            if (ok || !PlatformProcess.IsProcessAlive(pid)) {
+                rep.closedCount = rep.closedCount + 1;
+            } else {
+                rep.failedCount = rep.failedCount + 1;
+            }
+        }
+        // 等 Windows 内核彻底释放文件句柄
+        Thread.Sleep(250);
+
+        if (rep.failedCount == 0) {
+            rep.message = "已安全关闭 " + Convert.ToString(rep.closedCount) + " 个占用进程";
+            if (rep.skippedProtectedCount > 0) {
+                rep.message = rep.message + "（已跳过 " + Convert.ToString(rep.skippedProtectedCount) + " 个系统保护进程）";
+            }
+        } else {
+            rep.message = "已关闭 " + Convert.ToString(rep.closedCount) + " 个进程，仍有 "
+                + Convert.ToString(rep.failedCount) + " 个无法关闭（可能需要管理员权限或手动退出）";
+        }
+        return rep;
+    }
+
+    private static void SampleFiles(string dir, List<string> outFiles, int limit) {
+        if (outFiles.Count >= limit) { return; }
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        PlatformFs.FastListDir(dir, names, sizes, attrs, ticks);
+        string prefix = PlatformPaths.Prefix(dir);
+        for (int i = 0; i < names.Count; i = i + 1) {
+            if (outFiles.Count >= limit) { return; }
+            string p = prefix + names[i];
+            if ((attrs[i] & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                if ((attrs[i] & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                    MigrationEngine.SampleFiles(p, outFiles, limit);
+                }
+            } else {
+                outFiles.Add(p);
+            }
+        }
+    }
+
+    // 执行搬家：支持断点续传 + 逐文件核验 + 原子切换 + 台账记账
+    public static MigrationReport ExecuteMigration(
+        string id,
+        string displayName,
+        string sourcePath,
+        string targetPath,
+        string strategy,
+        string envKey,
+        CancellationToken token,
+        Action<int, string> onProgress) {
+        return MigrationEngine.ExecuteMigrationWithHint(id, displayName, sourcePath, targetPath, strategy, envKey, "", token, onProgress);
+    }
+
+    public static MigrationReport ExecuteMigrationWithHint(
+        string id,
+        string displayName,
+        string sourcePath,
+        string targetPath,
+        string strategy,
+        string envKey,
+        string processHint,
+        CancellationToken token,
+        Action<int, string> onProgress) {
+        MigrationReport rep = new MigrationReport();
+        MigrationPlan plan = MigrationEngine.Preflight(sourcePath, targetPath, strategy, processHint);
+        if (!plan.ok) {
+            rep.message = plan.reason;
+            return rep;
+        }
+        string src = plan.sourcePath;
+        string dst = plan.targetPath;
+        string metaNote = "";
+        strategy = plan.strategy;
+        List<MigrationRecord> existingRecords = MigrationEngine.LoadLedger();
+        for (int k = 0; k < existingRecords.Count; k = k + 1) {
+            MigrationRecord previous = existingRecords[k];
+            if (previous.sourcePath == src || previous.targetPath == src || (id != "" && previous.id == id)) {
+                rep.message = "此文件夹已有搬家记录，请先检查原记录"; return rep;
+            }
+        }
+        if (strategy != "junction" && envKey == "") { rep.message = "缺少重定向设置，未修改文件"; return rep; }
+        if (strategy == "known_folder" && PlatformProcess.GetUserFolderPath(envKey) != src) {
+            rep.message = "系统文件夹位置已变化，请重新选择"; return rep;
+        }
+        #if WINDOWS
+        if (strategy == "env_var") {
+            nint existing = Registry.OpenKey(Registry.Hkcu(), "Environment", false);
+            string value = existing != 0 ? Registry.GetString(existing, envKey) : "";
+            if (existing != 0) { Registry.CloseKey(existing); }
+            if (value != "") { rep.message = envKey + " 已有自定义路径，请通过应用设置迁移"; return rep; }
+        }
+        #endif
+        if (token != null && token.IsCancellationRequested) { rep.message = "已取消，原文件保持不变"; return rep; }
+        if (!MigrationEngine.DestinationAvailable(src, dst)) { rep.message = "目标已变化，请重新选择空文件夹"; return rep; }
+
+        if (!Directory.Exists(dst)) {
+            Directory.CreateDirectoryRecursive(dst);
+        }
+
+        if (!PlatformFs.PlainPath(dst) || !Directory.Exists(dst)) { rep.message = "无法创建目标文件夹，请检查写入权限"; return rep; }
+        // 断点文件只允许复用内容一致的副本。
+        List<string> relFiles = new List<string>();
+        List<long> relSizes = new List<long>();
+        List<long> relTicks = new List<long>();
+        List<string> relDirs = new List<string>();
+        if (!MigrationEngine.CollectCopyManifest(src, "", relDirs, relFiles, relSizes, relTicks) || relFiles.Count != plan.fileCount) {
+            rep.message = "源目录有变化或无法完整读取，请重新检查"; return rep;
+        }
+
+        for (int i = 0; i < relDirs.Count; i = i + 1) {
+            string d = PlatformPaths.Combine(dst, relDirs[i]);
+            if (!PlatformFs.PlainPath(d)) { rep.message = "目标含链接：" + d; return rep; }
+            if (!Directory.Exists(d)) { Directory.CreateDirectoryRecursive(d); }
+            if (!Directory.Exists(d)) { rep.message = "无法创建：" + d; return rep; }
+        }
+
+        long copiedBytes = 0;
+        for (int i = 0; i < relFiles.Count; i = i + 1) {
+            if (token != null && token.IsCancellationRequested) {
+                MigrationEngine.SaveResumeMarker(dst, src, i, relFiles.Count);
+                rep.message = "迁移已暂停取消，已拷贝进度已保留在目标目录（下次可增量续传）。";
+                return rep;
+            }
+            string rf = relFiles[i];
+            string sFile = PlatformPaths.Combine(src, rf);
+            string dFile = PlatformPaths.Combine(dst, rf);
+            if (PlatformFs.GetFileAttrs(dFile) != -1) {
+                if (!PlatformFs.SameContent(sFile, dFile, relSizes[i])) {
+                    rep.message = "同名文件内容不同，已保留两边文件：" + rf; return rep;
+                }
+            } else if (!PlatformFs.CopyFilePreserve(sFile, dFile)) {
+                rep.message = "复制失败，原文件仍在：" + sFile; return rep;
+            }
+            copiedBytes = copiedBytes + relSizes[i];
+            if (onProgress != null && (i % 16 == 0 || i == relFiles.Count - 1)) {
+                int pct = plan.sourceBytes > 0 ? (int)(copiedBytes * 75L / plan.sourceBytes) : 75;
+                if (pct > 75) { pct = 75; }
+                onProgress(pct, "正在迁移：" + rf);
+            }
+        }
+
+        #if !WINDOWS
+        // 目录权限、符号链接：先写完文件再改目录权限，免得只读目录挡住写入
+        if (!MigrationEngine.CopyPosixTreeExtras(src, dst, relDirs)) {
+            rep.message = "重建符号链接失败：" + dst;
+            return rep;
+        }
+        metaNote = MigrationEngine.MetaNote(src, dst);
+        #endif
+
+        if (onProgress != null) { onProgress(80, "正在逐个核对文件内容…"); }
+        if (!MigrationEngine.ClearResumeMarker(dst, src)) { rep.message = "目标中有同名状态文件，原目录未切换"; return rep; }
+        if (!MigrationEngine.CheckTree(src, dst, false, token)) {
+            if (token != null && token.IsCancellationRequested) {
+                MigrationEngine.SaveResumeMarker(dst, src, relFiles.Count, relFiles.Count);
+                rep.message = "已取消，原件未动。再次选择相同位置可继续"; return rep;
+            }
+            rep.message = "文件有变化或无法核对。原目录未切换，副本位于 " + dst; return rep;
+        }
+        rep.filesVerified = relFiles.Count;
+        if (onProgress != null) { onProgress(88, "准备切换目录…"); }
+        if (token != null && token.IsCancellationRequested) {
+            MigrationEngine.SaveResumeMarker(dst, src, relFiles.Count, relFiles.Count);
+            rep.message = "已取消，原目录未切换"; return rep;
+        }
+        string oldPath = src;
+        if (strategy == "known_folder" && envKey != "") {
+            if (!PlatformProcess.SetUserFolderPath(envKey, dst) || PlatformProcess.GetUserFolderPath(envKey) != dst) {
+                rep.message = "调用 SHSetKnownFolderPath 重定向系统目录失败，已保留原目录确保安全。";
+                return rep;
+            }
+
+        } else if (strategy == "env_var" && envKey != "") {
+            if (!MigrationEngine.SetUserEnvVar(envKey, dst)) {
+                rep.message = "写入用户环境变量 " + envKey + " 失败，已保留原目录确保安全。";
+                return rep;
+            }
+
+        } else {
+            // 默认：事务性 Junction 切换
+            string tempOld = src + ".__transferring__";
+            if (PlatformFs.GetFileAttrs(tempOld) != -1) {
+                tempOld = src + ".__transferring_" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + "__";
+            }
+            if (PlatformFs.GetFileAttrs(tempOld) != -1 || !PlatformFs.MovePath(src, tempOld)) {
+                rep.message = "原子重命名原目录失败（可能仍有文件被占用）";
+                return rep;
+            }
+            string jErr = "";
+            if (!PlatformFs.CreateLink(src, dst, ref jErr)) {
+                // 自动回滚
+                if (PlatformFs.PlainPath(src) && Directory.Exists(src)) { try { Directory.Delete(src); } catch (Exception) {} }
+                bool restored = PlatformFs.MovePath(tempOld, src);
+                rep.message = restored ? "创建链接失败，已恢复原目录：" + jErr : "切换未完成，原文件保存在 " + tempOld;
+                return rep;
+            }
+            oldPath = tempOld;
+        }
+
+        // 4. 记入持久化迁移台账
+        MigrationRecord rec = new MigrationRecord();
+        rec.id = id != "" ? id : ("mig-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()));
+        rec.name = displayName != "" ? displayName : src;
+        rec.sourcePath = src;
+        rec.targetPath = dst;
+        rec.strategy = strategy;
+        rec.envKey = envKey;
+        rec.bytesMoved = plan.sourceBytes;
+        rec.migratedAt = Convert.ToString(DateTime.GetCurrentUnixMilliseconds() / 1000L);
+        rec.health = "healthy";
+        try {
+            MigrationEngine.UpsertLedgerRecord(rec);
+        } catch (Exception) {
+            rep.message = "路径已切换，记录写入失败。原件仍在 " + oldPath + "，新位置 " + dst; return rep;
+        }
+        if (!MigrationEngine.CheckTree(oldPath, dst, true, null)) {
+            rep.tempLeftoverPath = oldPath;
+            metaNote = metaNote + "。有变动或无法移除的原件，请核对 " + oldPath;
+        }
+
+        if (onProgress != null) { onProgress(100, "迁移完成"); }
+        rep.ok = true;
+        rep.bytesMoved = plan.sourceBytes;
+        rep.message = "已成功迁移 " + DiskScanner.FormatBytes(plan.sourceBytes) + "（核验 " + Convert.ToString(rep.filesVerified) + " 个文件）" + metaNote;
+        return rep;
+    }
+
+    // 一键迁回原盘（撤销 Junction / 环境变量 / KnownFolder 并拷回校验）
+    public static MigrationReport RollbackMigration(string recordId) {
+        MigrationReport rep = new MigrationReport();
+        List<MigrationRecord> records = MigrationEngine.LoadAndCheckLedger();
+        MigrationRecord target = null;
+        for (int i = 0; i < records.Count; i = i + 1) {
+            if (records[i].id == recordId) { target = records[i]; break; }
+        }
+        if (target == null) {
+            rep.message = "未找到对应的迁移台账记录";
+            return rep;
+        }
+        if (!Directory.Exists(target.targetPath)) {
+            rep.message = "目标数据目录已丢失，无法迁回：" + target.targetPath;
+            return rep;
+        }
+        if (target.health != "healthy" || !PlatformFs.PlainPath(target.targetPath)
+            || PlatformFs.VolumeRootOf(target.sourcePath) == PlatformFs.VolumeRootOf(target.targetPath)
+            || LargeFileEngine.IsProtectedSystemPath(target.targetPath) || PlatformFs.IsMountPoint(target.targetPath)
+            || target.targetPath == PlatformPaths.HomeDir() || PlatformPaths.IsRoot(target.sourcePath)
+            || (target.strategy != "junction" && PlatformFs.GetFileAttrs(target.sourcePath) != -1)) {
+            rep.message = "原路径已被占用，或链接与记录不符。已停止迁回，请核对两边的文件"; return rep;
+        }
+        string srcRoot = PlatformFs.VolumeRootOf(target.sourcePath);
+        MigrationPlan check = new MigrationPlan();
+        MigrationEngine.InspectSourceTree(target.targetPath, check);
+        if (check.reason != "" || check.hasCloudPlaceholder) { rep.message = "迁回前无法完整读取文件，请先检查文件夹"; return rep; }
+        MigrationEngine.DetectRunningProcesses(target.targetPath, "", check);
+        if (check.runningProcesses.Count > 0) { rep.message = "请先退出 " + check.runningProcesses[0] + " 再迁回"; return rep; }
+        long needBytes = check.sourceBytes;
+        DiskUsage srcUsage = PlatformFs.VolumeUsage(srcRoot);
+        if (srcUsage.availBytes <= needBytes + 104857600L) {
+            rep.message = "原" + PlatformPaths.VolumeWord() + " " + PlatformPaths.TrimDir(srcRoot) + " 可用空间不足，无法迁回";
+            return rep;
+        }
+
+        string rollbackNote = "";
+        // 在原卷独立暂存，校验完成前原链接一直可用。
+        string stage = target.sourcePath + ".diskbutler-restore-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        if (!PlatformFs.PlainPath(stage) || PlatformFs.GetFileAttrs(stage) != -1) { rep.message = "原路径不可用"; return rep; }
+        Directory.CreateDirectoryRecursive(stage);
+        List<string> relDirs = new List<string>();
+        List<string> relFiles = new List<string>();
+        List<long> relSizes = new List<long>();
+        List<long> relTicks = new List<long>();
+        if (!MigrationEngine.CollectCopyManifest(target.targetPath, "", relDirs, relFiles, relSizes, relTicks)) {
+            rep.message = "无法完整读取搬家目录，未切换路径"; return rep;
+        }
+        for (int i = 0; i < relDirs.Count; i = i + 1) {
+            string d = PlatformPaths.Combine(stage, relDirs[i]);
+            if (!PlatformFs.PlainPath(d)) { rep.message = "目标含链接：" + d; return rep; }
+            if (!Directory.Exists(d)) { Directory.CreateDirectoryRecursive(d); }
+            if (!Directory.Exists(d)) { rep.message = "无法创建：" + d; return rep; }
+        }
+        for (int i = 0; i < relFiles.Count; i = i + 1) {
+            string sFile = PlatformPaths.Combine(target.targetPath, relFiles[i]);
+            string dFile = PlatformPaths.Combine(stage, relFiles[i]);
+            if (!PlatformFs.CopyFilePreserve(sFile, dFile)) {
+                rep.message = "回迁拷贝失败：" + relFiles[i];
+                return rep;
+            }
+        }
+        #if !WINDOWS
+        if (!MigrationEngine.CopyPosixTreeExtras(target.targetPath, stage, relDirs)) {
+            rep.message = "重建符号链接失败：" + stage;
+            return rep;
+        }
+        rollbackNote = MigrationEngine.MetaNote(target.targetPath, stage);
+        #endif
+        if (!MigrationEngine.CheckTree(target.targetPath, stage, false, null)) {
+            rep.message = "文件有变化，已停止迁回。暂存副本在 " + stage; return rep;
+        }
+        if (target.strategy == "junction") {
+            string err = "";
+            if (PlatformFs.GetLinkTarget(target.sourcePath) != target.targetPath || !PlatformFs.RemoveLink(target.sourcePath, ref err)) {
+                rep.message = "无法切换原路径，暂存副本在 " + stage; return rep;
+            }
+        }
+        if (PlatformFs.GetFileAttrs(target.sourcePath) != -1 || !PlatformFs.MovePath(stage, target.sourcePath)) {
+            string err = "";
+            if (target.strategy == "junction" && PlatformFs.GetFileAttrs(target.sourcePath) == -1) {
+                PlatformFs.CreateLink(target.sourcePath, target.targetPath, ref err);
+            }
+            rep.message = "切换未完成，原数据仍在 " + target.targetPath + "，暂存副本在 " + stage; return rep;
+        }
+        if (target.strategy == "known_folder" && (!PlatformProcess.SetUserFolderPath(target.envKey, target.sourcePath) || PlatformProcess.GetUserFolderPath(target.envKey) != target.sourcePath)) {
+            rep.message = "系统目录设置未恢复，已保留两边文件"; return rep;
+        }
+        if (target.strategy == "env_var" && !MigrationEngine.DeleteUserEnvVar(target.envKey)) {
+            rep.message = "环境变量未恢复，已保留两边文件"; return rep;
+        }
+        if (!MigrationEngine.CheckTree(target.targetPath, target.sourcePath, true, null)) {
+            rollbackNote = rollbackNote + "。部分副本仍在 " + target.targetPath;
+        }
+        try { MigrationEngine.RemoveLedgerRecord(recordId); }
+        catch (Exception) { rollbackNote = rollbackNote + "。记录未能更新，请勿重复迁回"; }
+        rep.ok = true;
+        rep.bytesMoved = needBytes;
+        rep.filesVerified = relFiles.Count;
+        rep.message = "已安全迁回原路径：" + target.sourcePath + rollbackNote;
+        return rep;
+    }
+
+    // 重建失效的 Junction 联接点
+    public static bool RepairBrokenJunction(string recordId, ref string errOut) {
+        List<MigrationRecord> records = MigrationEngine.LoadLedger();
+        for (int i = 0; i < records.Count; i = i + 1) {
+            if (records[i].id == recordId) {
+                MigrationRecord r = records[i];
+                if (r.strategy != "junction") { errOut = "仅 Junction 模式支持断链修复"; return false; }
+                if (!Directory.Exists(r.targetPath)) { errOut = "目标目录不存在，无法重建连接：" + r.targetPath; return false; }
+                if (Directory.Exists(r.sourcePath)) {
+                    int a = PlatformFs.GetFileAttrs(r.sourcePath);
+                    if (a != -1 && (a & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) {
+                        if (PlatformFs.GetLinkTarget(r.sourcePath) != r.targetPath) { errOut = "原路径已指向其他位置"; return false; }
+                        return true;
+                    }
+                    errOut = "原路径已被普通文件夹占用，请先处理冲突：" + r.sourcePath;
+                    return false;
+                }
+                return PlatformFs.CreateLink(r.sourcePath, r.targetPath, ref errOut);
+            }
+        }
+        errOut = "未找到记录";
+        return false;
+    }
+
+    // 加载并实时巡检台账健康状态
+    public static List<MigrationRecord> LoadAndCheckLedger() {
+        List<MigrationRecord> list = MigrationEngine.LoadLedger();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            MigrationRecord r = list[i];
+            if (!Directory.Exists(r.targetPath)) {
+                r.health = "broken_target";
+            } else if (r.strategy == "junction") {
+                string jt = PlatformFs.GetLinkTarget(r.sourcePath);
+                if (jt == "") { r.health = "missing_link"; }
+                else { r.health = jt == r.targetPath ? "healthy" : "missing_link"; }
+            } else if (r.strategy == "env_var" && r.envKey != "") {
+                #if WINDOWS
+                nint k = Registry.OpenKey(Registry.Hkcu(), "Environment", false);
+                string cur = k != 0 ? Registry.GetString(k, r.envKey) : "";
+                if (k != 0) { Registry.CloseKey(k); }
+                r.health = (cur.ToLower() == r.targetPath.ToLower()) ? "healthy" : "env_changed";
+                #else
+                r.health = "missing_link"; // macOS / Linux 没有用户环境变量策略，记录只能来自别处
+                #endif
+            } else if (r.strategy == "known_folder" && r.envKey != "") {
+                string cur = PlatformProcess.GetUserFolderPath(r.envKey);
+                r.health = (cur.ToLower() == r.targetPath.ToLower()) ? "healthy" : "missing_link";
+            }
+        }
+        return list;
+    }
+
+    private static bool CollectCopyManifest(
+        string rootDir,
+        string relPrefix,
+        List<string> relDirs,
+        List<string> relFiles,
+        List<long> relSizes,
+        List<long> relTicks) {
+        string sep = PlatformPaths.Separator();
+        string cur = relPrefix == "" ? rootDir : (rootDir + sep + relPrefix);
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        if (!PlatformFs.PlainPath(cur) || !PlatformFs.FastListDir(cur, names, sizes, attrs, ticks)) { return false; }
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string nm = names[i];
+            if (relPrefix == "" && nm == ".diskbutler-transfer-state.json") { return false; }
+            if ((attrs[i] & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) {
+                #if !WINDOWS
+                if (PlatformFs.GetLinkTarget(PlatformPaths.Combine(cur, nm)) != "") { continue; }
+                #endif
+                return false;
+            }
+            string rel = relPrefix == "" ? nm : (relPrefix + sep + nm);
+            if ((attrs[i] & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                if ((attrs[i] & PlatformFs.FILE_ATTR_REPARSE_POINT) == 0) {
+                    relDirs.Add(rel);
+                    if (!MigrationEngine.CollectCopyManifest(rootDir, rel, relDirs, relFiles, relSizes, relTicks)) { return false; }
+                }
+            } else {
+                if ((attrs[i] & PlatformFs.FILE_ATTR_DEVICE) != 0) { continue; }
+                relFiles.Add(rel);
+                relSizes.Add(sizes[i]);
+                relTicks.Add(ticks[i]);
+            }
+        }
+        return true;
+    }
+
+    private static bool DestinationAvailable(string src, string dst) {
+        if (!PlatformFs.PlainPath(dst)) { return false; }
+        if (PlatformFs.GetFileAttrs(dst) == -1) { return true; }
+        if (!Directory.Exists(dst)) { return false; }
+        List<string> names = new List<string>();
+        if (!PlatformFs.FastListDir(dst, names, new List<long>(), new List<int>(), new List<long>())) { return false; }
+        if (names.Count == 0) { return true; }
+        string marker = PlatformPaths.Combine(dst, ".diskbutler-transfer-state.json");
+        if (!PlatformFs.IsPlainFile(marker) || File.GetSize64(marker) > 16384L) { return false; }
+        try {
+            return MigrationEngine.JStr(JsonValue.Parse(File.ReadAllText(marker)), "source", "") == src;
+        } catch (Exception) { return false; }
+    }
+
+    // 只移除已在另一端逐字节核对过的文件。新增、变动、不可读的文件一律保留。
+    private static bool CheckTree(string src, string dst, bool retire, CancellationToken token) {
+        if (!PlatformFs.PlainPath(src) || !PlatformFs.PlainPath(dst) || !Directory.Exists(dst)) { return false; }
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        if (!PlatformFs.FastListDir(src, names, sizes, attrs, new List<long>())) { return false; }
+        List<string> other = new List<string>();
+        if (!PlatformFs.FastListDir(dst, other, new List<long>(), new List<int>(), new List<long>())) { return false; }
+        int regular = 0;
+        for (int i = 0; i < names.Count; i = i + 1) {
+            if (token != null && token.IsCancellationRequested) { return false; }
+            string a = PlatformPaths.Combine(src, names[i]);
+            string b = PlatformPaths.Combine(dst, names[i]);
+            if ((attrs[i] & PlatformFs.FILE_ATTR_DEVICE) != 0) { continue; }
+            regular = regular + 1;
+            if ((attrs[i] & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) {
+                string link = PlatformFs.GetLinkTarget(a);
+                if (link == "" || link != PlatformFs.GetLinkTarget(b)) { return false; }
+                string err = "";
+                if (retire && !PlatformFs.RemoveLink(a, ref err)) { return false; }
+            } else if ((attrs[i] & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                if (!MigrationEngine.CheckTree(a, b, retire, token)) { return false; }
+            } else {
+                if (!PlatformFs.SameContent(a, b, sizes[i])) { return false; }
+                if (retire && !PlatformFs.DeletePlainFile(a)) { return false; }
+            }
+        }
+        if (regular != other.Count) { return false; }
+        if (retire) { try { Directory.Delete(src); } catch (Exception) { return false; } }
+        return !retire || PlatformFs.GetFileAttrs(src) == -1;
+    }
+
+    private static void SaveResumeMarker(string dst, string src, int doneFiles, int totalFiles) {
+        JsonValue j = JsonValue.NewObject();
+        j.PutStr("source", src);
+        j.PutInt("doneFiles", doneFiles);
+        j.PutInt("totalFiles", totalFiles);
+        string marker = PlatformPaths.Combine(dst, ".diskbutler-transfer-state.json");
+        if (!PlatformFs.PlainPath(marker) || PlatformFs.GetFileAttrs(marker) != -1) { return; }
+        try { File.WriteAllText(marker, j.ToJson()); } catch (Exception) { }
+    }
+
+    private static bool ClearResumeMarker(string dst, string src) {
+        string p = PlatformPaths.Combine(dst, ".diskbutler-transfer-state.json");
+        if (PlatformFs.GetFileAttrs(p) == -1) { return true; }
+        if (!MigrationEngine.DestinationAvailable(src, dst)) { return false; }
+        return PlatformFs.DeletePlainFile(p);
+    }
+
+    private static bool SetUserEnvVar(string key, string val) {
+        #if WINDOWS
+        nint k = Registry.CreateKey(Registry.Hkcu(), "Environment");
+        if (k == 0) { return false; }
+        try {
+            Registry.SetString(k, key, val);
+            return Registry.GetString(k, key) == val;
+        } finally {
+            Registry.CloseKey(k);
+        }
+        #else
+        return false;
+        #endif
+    }
+
+    private static bool DeleteUserEnvVar(string key) {
+        #if WINDOWS
+        nint k = Registry.OpenKey(Registry.Hkcu(), "Environment", true);
+        if (k != 0) {
+            try { Registry.DeleteValue(k, key); return Registry.GetString(k, key) == ""; } finally { Registry.CloseKey(k); }
+        }
+        #endif
+        return false;
+    }
+
+    private static List<MigrationRecord> LoadLedger() {
+        List<MigrationRecord> list = new List<MigrationRecord>();
+        string p = MigrationEngine.LedgerPath();
+        if (!File.Exists(p)) { return list; }
+        string txt = File.ReadAllText(p);
+        if (txt == null || txt == "") { return list; }
+        JsonValue arr = JsonValue.Parse(txt);
+        if (arr == null || arr.items == null) { return list; }
+        int c = arr.items.Count;
+        for (int i = 0; i < c; i = i + 1) {
+            JsonValue o = arr.items[i];
+            if (o == null) { continue; }
+            MigrationRecord r = new MigrationRecord();
+            r.id = MigrationEngine.JStr(o, "id", "");
+            r.name = MigrationEngine.JStr(o, "name", "");
+            r.sourcePath = MigrationEngine.JStr(o, "sourcePath", "");
+            r.targetPath = MigrationEngine.JStr(o, "targetPath", "");
+            r.strategy = MigrationEngine.JStr(o, "strategy", "junction");
+            r.envKey = MigrationEngine.JStr(o, "envKey", "");
+            r.migratedAt = MigrationEngine.JStr(o, "migratedAt", "");
+            string bStr = MigrationEngine.JStr(o, "bytesMoved", "0");
+            long bv = 0;
+            for (int k = 0; k < bStr.Length; k = k + 1) {
+                int ch = bStr[k] & 255;
+                if (ch >= 48 && ch <= 57) { bv = bv * 10L + (long)(ch - 48); }
+            }
+            r.bytesMoved = bv;
+            list.Add(r);
+        }
+        return list;
+    }
+
+    private static void SaveLedger(List<MigrationRecord> list) {
+        JsonValue arr = JsonValue.NewArray();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            MigrationRecord r = list[i];
+            JsonValue o = JsonValue.NewObject();
+            o.PutStr("id", r.id);
+            o.PutStr("name", r.name);
+            o.PutStr("sourcePath", r.sourcePath);
+            o.PutStr("targetPath", r.targetPath);
+            o.PutStr("strategy", r.strategy);
+            o.PutStr("envKey", r.envKey);
+            o.PutStr("bytesMoved", Convert.ToString(r.bytesMoved));
+            o.PutStr("migratedAt", r.migratedAt);
+            arr.Append(o);
+        }
+        string path = MigrationEngine.LedgerPath();
+        string temp = path + "." + Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + ".tmp";
+        if (!PlatformFs.PlainPath(path) || PlatformFs.GetFileAttrs(temp) != -1) { throw new IOException("搬家记录路径不可用"); }
+        string text = arr.ToJson();
+        File.WriteAllText(temp, text);
+        if (File.ReadAllText(temp) != text) { throw new IOException("搬家记录未完整写入"); }
+        File.Move(temp, path, true);
+    }
+
+    private static void UpsertLedgerRecord(MigrationRecord rec) {
+        List<MigrationRecord> list = MigrationEngine.LoadLedger();
+        bool replaced = false;
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].id == rec.id || list[i].sourcePath == rec.sourcePath) {
+                list[i] = rec;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) { list.Add(rec); }
+        MigrationEngine.SaveLedger(list);
+    }
+
+    private static void RemoveLedgerRecord(string id) {
+        List<MigrationRecord> list = MigrationEngine.LoadLedger();
+        List<MigrationRecord> kept = new List<MigrationRecord>();
+        for (int i = 0; i < list.Count; i = i + 1) {
+            if (list[i].id != id) { kept.Add(list[i]); }
+        }
+        MigrationEngine.SaveLedger(kept);
+    }
+
+    private static string JStr(JsonValue o, string k, string fb) {
+        if (o == null) { return fb; }
+        string s = o.Str(k, fb);
+        return s == null ? fb : s;
+    }
+}

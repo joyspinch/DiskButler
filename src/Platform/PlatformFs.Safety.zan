@@ -1,0 +1,106 @@
+using System;
+using System.IO;
+
+namespace DiskButler.Platform;
+
+// 所有会改动磁盘的入口共用。禁止相对路径、穿越、特殊设备和经链接转向的父目录。
+public partial class PlatformFs {
+    public static bool PlainPath(string path) {
+        if (path == null || path == "" || path != path.Trim()) { return false; }
+        for (int k = 0; k < path.Length; k = k + 1) {
+            if ((path[k] & 255) == 0) { return false; }
+        }
+        string p = PlatformPaths.TrimDir(PlatformPaths.Native(path));
+        string sep = PlatformPaths.Separator();
+        #if WINDOWS
+        if (p.Length < 4 || p[1] != ':' || p[2] != '\\' || !"ABCDEFGHIJKLMNOPQRSTUVWXYZ".Contains(p.Substring(0, 1).ToUpper())) { return false; }
+        if (p.Substring(2).Contains(":") || p.Contains("*") || p.Contains("?")) { return false; }
+        #else
+        if (!p.StartsWith("/") || p == "/") { return false; }
+        #endif
+        while (!PlatformPaths.IsRoot(p)) {
+            int cut = p.LastIndexOf(sep);
+            if (cut < 0) { return false; }
+            string leaf = p.Substring(cut + 1);
+            if (leaf == "" || leaf == "." || leaf == "..") { return false; }
+            #if WINDOWS
+            if (leaf.EndsWith(" ") || leaf.EndsWith(".")) { return false; }
+            #endif
+            int a = PlatformFs.GetFileAttrs(p);
+            if (a != -1 && (a & (FILE_ATTR_REPARSE_POINT | FILE_ATTR_DEVICE)) != 0) { return false; }
+            if (cut == 0) { break; }
+            #if WINDOWS
+            if (cut == 2) { break; }
+            #endif
+            p = p.Substring(0, cut);
+        }
+        return true;
+    }
+
+    // POSIX SDK 的 File.GetLastWriteTime 尚返回 0，使用与枚举一致的 stat 秒数。
+    public static long ModifiedSeconds(string path) {
+        #if WINDOWS
+        return File.GetLastWriteTime(path);
+        #else
+        nint st = NativeMemory.Alloc(STAT_SIZE);
+        try {
+            if (!PlatformFs.StatPath(path, false, st)) { return 0L; }
+            return PlatformFs.StatLong(st, PlatformFs.StatOffMtime());
+        } finally { NativeMemory.Free(st); }
+        #endif
+    }
+
+    public static bool IsPlainFile(string path) {
+        if (!PlatformFs.PlainPath(path)) { return false; }
+        int a = PlatformFs.GetFileAttrs(path);
+        return a != -1 && (a & (FILE_ATTR_DIRECTORY | FILE_ATTR_DEVICE | FILE_ATTR_REPARSE_POINT
+            | FILE_ATTR_RECALL_ON_OPEN | FILE_ATTR_RECALL_ON_DATA_ACCESS)) == 0 && File.Exists(path);
+    }
+
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "DeleteFileW")]
+    private static extern int WinDeletePlainFile(nint path);
+    #endif
+
+    // 标准库 File.Delete 不返回失败状态。仅在系统确认删除后计入清理或搬家结果。
+    public static bool DeletePlainFile(string path) {
+        if (!PlatformFs.IsPlainFile(path) || (PlatformFs.GetFileAttrs(path) & FILE_ATTR_READONLY) != 0) { return false; }
+        #if WINDOWS
+        nint w = Wide.Of(path);
+        try { return PlatformFs.WinDeletePlainFile(w) != 0 && PlatformFs.GetFileAttrs(path) == -1; }
+        finally { Wide.Free(w); }
+        #else
+        return PlatformFs.PosixUnlink(path) == 0 && PlatformFs.GetFileAttrs(path) == -1;
+        #endif
+    }
+
+    [DllImport("crt", EntryPoint = "memcmp")]
+    private static extern int CompareBlocks(nint first, nint second, long bytes);
+
+    // 固定内存逐块比对，空文件、短读和校验时长度变化单独处理。
+    public static bool SameContent(string src, string dst, long size) {
+        if (size < 0L || !PlatformFs.IsPlainFile(src) || !PlatformFs.IsPlainFile(dst)) { return false; }
+        FileStream a = null;
+        FileStream b = null;
+        nint buf = NativeMemory.Alloc(524288);
+        try {
+            if (File.GetSize64(src) != size || File.GetSize64(dst) != size) { return false; }
+            a = FileStream.OpenRead(src);
+            b = FileStream.OpenRead(dst);
+            long left = size;
+            while (left > 0L) {
+                int n = left > 262144L ? 262144 : (int)left;
+                if (a.ReadInto(buf, n) != n || b.ReadInto(buf + 262144, n) != n
+                    || PlatformFs.CompareBlocks(buf, buf + 262144, (long)n) != 0) { return false; }
+                left = left - (long)n;
+            }
+            return File.GetSize64(src) == size && File.GetSize64(dst) == size;
+        } catch (Exception) {
+            return false;
+        } finally {
+            if (a != null) { a.Close(); }
+            if (b != null) { b.Close(); }
+            NativeMemory.Free(buf);
+        }
+    }
+}

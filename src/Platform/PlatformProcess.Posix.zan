@@ -1,0 +1,266 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+namespace DiskButler.Platform;
+
+#if !WINDOWS
+
+// PlatformProcess 的 macOS / Linux 实现。
+// 进程信息：Linux 直接读 /proc；macOS 没有 /proc，用系统自带的 ps（-o comm 即完整可执行路径）。
+public partial class PlatformProcess {
+    [DllImport("crt", EntryPoint = "getpid")]
+    private static extern int PosixGetpid();
+
+    [DllImport("crt", EntryPoint = "kill")]
+    private static extern int PosixKill(int pid, int sig);
+
+    [DllImport("crt", EntryPoint = "readlink")]
+    private static extern long PosixReadlink(string path, byte[] buf, int size);
+
+    private const int SIGTERM = 15;
+    private const int SIGKILL = 9;
+
+    public static int PosixCurrentPid() {
+        return PlatformProcess.PosixGetpid();
+    }
+
+    // 信号 0 只做存在性探测，不产生任何副作用
+    public static bool PosixIsProcessAlive(int pid) {
+        if (pid <= 0) { return false; }
+        if (pid == 1) { return true; }
+        return PlatformProcess.PosixKill(pid, 0) == 0;
+    }
+
+    // 关键系统进程清单：init 与内核线程、D-Bus、显示服务器与桌面壳、音频、登录与权限管理、网络与打印服务、
+    // macOS 的窗口与文件管理进程，以及本工具自身。传入的名字已转小写。
+    public static bool PosixIsProtectedSystemProcess(string name) {
+        string n = name == null ? "" : name.Trim();
+        if (n == "" || n == "diskbutler" || n == "diskbutler_probe" || n == "enginetests" || n == "platformtests") { return true; }
+        if (n == "init" || n == "kthreadd" || n.StartsWith("systemd") || n.StartsWith("kworker")
+            || n.StartsWith("ksoftirqd") || n.StartsWith("migration") || n.StartsWith("rcu_")
+            || n.StartsWith("cpuhp") || n.StartsWith("nv_queue") || n.StartsWith("jbd2")) {
+            return true;
+        }
+        if (n == "dbus-daemon" || n == "dbus-broker" || n == "dbus-broker-launch"
+            || n == "xorg" || n == "xwayland" || n == "wayland" || n == "weston" || n == "gnome-shell"
+            || n == "kwin_wayland" || n == "kwin_x11" || n == "sway" || n == "i3" || n == "hyprland"
+            || n == "pipewire" || n == "wireplumber" || n == "pulseaudio" || n == "sshd" || n == "cron"
+            || n == "crond" || n == "atd" || n == "rsyslogd" || n == "auditd" || n == "gdm" || n == "gdm3"
+            || n == "sddm" || n == "lightdm" || n == "lxdm" || n == "accounts-daemon" || n == "polkitd"
+            || n == "udisksd" || n == "upowerd" || n == "networkmanager" || n == "wpa_supplicant"
+            || n == "bluetoothd" || n == "cupsd" || n == "cups-browsed" || n == "avahi-daemon"
+            || n == "containerd" || n == "dockerd" || n == "podman" || n == "vmtoolsd") {
+            return true;
+        }
+        if (n == "launchd" || n == "loginwindow" || n == "windowserver" || n == "finder" || n == "dock"
+            || n == "systemuiserver" || n == "controlcenter" || n == "spotlight" || n == "mds"
+            || n == "mds_stores" || n == "kernel_task" || n == "cfprefsd" || n == "distnoted" || n == "notifyd"
+            || n == "coreduetd" || n == "securityd" || n == "trustd" || n == "sandboxd") {
+            return true;
+        }
+        return false;
+    }
+
+    // 请求进程退出。Linux 的约定是 SIGTERM（会话注销与 systemd 停服务都用它，关心数据的应用会自行落盘）。
+    // macOS 桌面应用不按信号优雅退出——标准做法是发 Apple Event 的 quit 让应用弹保存确认，
+    // 直接发信号会让未保存内容丢失，所以这里不代劳，由界面提示用户手动退出。
+    public static int PosixSendCloseRequest(int pid) {
+        #if LINUX
+        if (pid <= 1 || pid == PlatformProcess.PosixGetpid()) { return 0; }
+        return PlatformProcess.PosixKill(pid, SIGTERM) == 0 ? 1 : 0;
+        #else
+        return 0;
+        #endif
+    }
+
+    public static bool PosixGracefulCloseProcess(int pid, int graceMs, bool allowForceFallback) {
+        #if LINUX
+        if (pid <= 1 || pid == PlatformProcess.PosixGetpid()) { return false; }
+        if (!PlatformProcess.PosixIsProcessAlive(pid)) { return true; }
+        if (PlatformProcess.PosixSendCloseRequest(pid) == 0) { return false; }
+        int waited = 0;
+        while (waited < graceMs) {
+            Thread.Sleep(80);
+            waited = waited + 80;
+            if (!PlatformProcess.PosixIsProcessAlive(pid)) { return true; }
+        }
+        if (!allowForceFallback) { return false; }
+        if (PlatformProcess.PosixKill(pid, SIGKILL) != 0) { return false; }
+        Thread.Sleep(300);
+        return !PlatformProcess.PosixIsProcessAlive(pid);
+        #else
+        return false;
+        #endif
+    }
+
+    private static string ReadLinkTarget(string path) {
+        byte[] buf = new byte[4097];
+        long n = PlatformProcess.PosixReadlink(path, buf, 4096);
+        if (n <= 0L) { return ""; }
+        return buf.ToStr(0, (int)n);
+    }
+
+    // 读取文本文件并返回行列表；不可读（无权限 / 进程已退出）返回空表
+    private static List<string> ReadLines(string path) {
+        try {
+            return File.ReadAllLines(path);
+        } catch (Exception _ex) {
+            return new List<string>();
+        }
+    }
+
+    private static string ProcField(List<string> lines, string prefix) {
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            if (lines[i].StartsWith(prefix)) { return lines[i].Substring(prefix.Length).Trim(); }
+        }
+        return "";
+    }
+
+    // 取字符串开头的十进制数字；不是以数字开头返回 -1
+    private static long ParseLeadingLong(string s) {
+        if (s == null || s == "") { return -1L; }
+        long v = 0L;
+        for (int i = 0; i < s.Length; i = i + 1) {
+            int c = s[i] & 255;
+            if (c < 48 || c > 57) { break; }
+            v = v * 10L + (long)(c - 48);
+        }
+        return v;
+    }
+
+    private static int ParsePid(string s) {
+        long v = PlatformProcess.ParseLeadingLong(s == null ? "" : s.Trim());
+        if (v <= 0L || v > 2147483647L) { return -1; }
+        return (int)v;
+    }
+
+    private static List<string> RunPs(string format, string select) {
+        try {
+            List<string> args = new List<string>();
+            args.Add("-o");
+            args.Add(format);
+            if (select == "") {
+                args.Add("-a");
+            } else {
+                args.Add("-p");
+                args.Add(select);
+            }
+            ProcessResult r = Process.CaptureSafe("/bin/ps", args, 6000);
+            if (r == null || r.lines == null) { return new List<string>(); }
+            return r.lines;
+        } catch (Exception _ex) {
+            return new List<string>();
+        }
+    }
+
+    public static void PosixListRunningProcesses(List<int> pids, List<string> names) {
+        #if LINUX
+        // 注意：Directory.GetDirectories 返回裸目录名（GetFiles 才返回完整路径）
+        List<string> procs = Directory.GetDirectories("/proc");
+        for (int i = 0; i < procs.Count; i = i + 1) {
+            int slash = procs[i].LastIndexOf("/");
+            string leaf = slash >= 0 ? procs[i].Substring(slash + 1) : procs[i];
+            int pid = PlatformProcess.ParsePid(leaf);
+            if (pid <= 0) { continue; }
+            List<string> comm = PlatformProcess.ReadLines("/proc/" + leaf + "/comm");
+            string nm = comm.Count > 0 ? comm[0].Trim() : "";
+            if (nm == "") { continue; }
+            pids.Add(pid);
+            names.Add(nm);
+        }
+        #else
+        List<string> lines = PlatformProcess.RunPs("pid=,comm=", "");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line == "") { continue; }
+            int sp = line.IndexOf(" ", 0);
+            if (sp < 0) { continue; }
+            int pid = PlatformProcess.ParsePid(line.Substring(0, sp));
+            string nm = line.Substring(sp + 1).Trim();
+            if (pid <= 0 || nm == "") { continue; }
+            pids.Add(pid);
+            names.Add(nm);
+        }
+        #endif
+    }
+
+    // 常驻内存字节数；读不到（无权限 / 进程已退出）返回 -1
+    public static long PosixGetProcessMemoryBytes(int pid) {
+        if (pid <= 0) { return -1L; }
+        #if LINUX
+        string rss = PlatformProcess.ProcField(PlatformProcess.ReadLines("/proc/" + Convert.ToString(pid) + "/status"), "VmRSS:");
+        long kb = PlatformProcess.ParseLeadingLong(rss);
+        return kb < 0L ? -1L : kb * 1024L;
+        #else
+        List<string> lines = PlatformProcess.RunPs("rss=", Convert.ToString(pid));
+        if (lines.Count == 0) { return -1L; }
+        long kb = PlatformProcess.ParseLeadingLong(lines[0].Trim());
+        return kb <= 0L ? -1L : kb * 1024L;
+        #endif
+    }
+
+    // 可执行文件完整路径
+    public static string PosixGetProcessExePath(int pid) {
+        if (pid <= 0) { return ""; }
+        #if LINUX
+        string exe = PlatformProcess.ReadLinkTarget("/proc/" + Convert.ToString(pid) + "/exe");
+        // 内核线程与其他用户进程的 exe 链接不可读：退回命令行首参数
+        if (exe == "") {
+            return PlatformProcess.ProcField(PlatformProcess.ReadLines("/proc/" + Convert.ToString(pid) + "/status"), "Name:");
+        }
+        // 文件被替换或删除后内核会在链接目标后追加 " (deleted)"
+        if (exe.EndsWith(" (deleted)")) { exe = exe.Substring(0, exe.Length - 10); }
+        return exe;
+        #else
+        List<string> lines = PlatformProcess.RunPs("comm=", Convert.ToString(pid));
+        return lines.Count > 0 ? lines[0].Trim() : "";
+        #endif
+    }
+
+    // 用户文件夹位置：
+    //   macOS 为主目录下的标准文件夹（视频对应 ~/Movies）；
+    //   Linux 读 XDG 的 ~/.config/user-dirs.dirs（跟随系统语言，例如中文系统的“下载”），缺失时用英文默认值
+    public static string PosixGetUserFolderPath(string key) {
+        string home = PlatformPaths.HomeDir();
+        if (key == null) { return ""; }
+        #if MACOS
+        if (key == "desktop") { return home + "/Desktop"; }
+        if (key == "documents") { return home + "/Documents"; }
+        if (key == "downloads") { return home + "/Downloads"; }
+        if (key == "videos") { return home + "/Movies"; }
+        if (key == "pictures") { return home + "/Pictures"; }
+        if (key == "music") { return home + "/Music"; }
+        return "";
+        #else
+        string xdgName = "";
+        string fallback = "";
+        if (key == "desktop") { xdgName = "XDG_DESKTOP_DIR"; fallback = "Desktop"; }
+        else if (key == "documents") { xdgName = "XDG_DOCUMENTS_DIR"; fallback = "Documents"; }
+        else if (key == "downloads") { xdgName = "XDG_DOWNLOAD_DIR"; fallback = "Downloads"; }
+        else if (key == "videos") { xdgName = "XDG_VIDEOS_DIR"; fallback = "Videos"; }
+        else if (key == "pictures") { xdgName = "XDG_PICTURES_DIR"; fallback = "Pictures"; }
+        else if (key == "music") { xdgName = "XDG_MUSIC_DIR"; fallback = "Music"; }
+        if (xdgName == "") { return ""; }
+        string configHome = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        if (configHome == null || configHome == "") { configHome = home + "/.config"; }
+        List<string> lines = PlatformProcess.ReadLines(configHome + "/user-dirs.dirs");
+        string prefix = xdgName + "=";
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (!line.StartsWith(prefix)) { continue; }
+            string v = line.Substring(prefix.Length).Trim();
+            if (v.StartsWith("\"")) { v = v.Substring(1); }
+            if (v.EndsWith("\"")) { v = v.Substring(0, v.Length - 1); }
+            if (v == "" || v == "$HOME" || v == "$HOME/") { continue; }
+            v = v.Replace("$HOME", home);
+            if (v.StartsWith("/")) { return v; }
+        }
+        return home + "/" + fallback;
+        #endif
+    }
+}
+
+#endif
