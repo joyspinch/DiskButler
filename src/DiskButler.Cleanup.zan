@@ -371,13 +371,14 @@ partial class DiskButler {
         if (pendingClean.Count == 0) { return; }
         List<string> ids = pendingClean;
         pendingClean = new List<string>();
+        SendBox<List<string>> idsBox = new SendBox<List<string>>(ids);
         ResetCleanupReview();
         writeBusy = true;
         cleanupResultText = "正在按确认清单处理，占用文件会跳过…";
         App app = this.GetApp();
         app.RequestRedraw();
         Thread.Start(() => {
-            CleanupReport rep = CleanupEngine.RunCleanup(ids, false);
+            CleanupReport rep = CleanupEngine.RunCleanup(idsBox.Unwrap(), false);
             app.Post(() => {
                 writeBusy = false;
                 advisorScanned = false;

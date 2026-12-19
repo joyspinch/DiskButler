@@ -1,4 +1,4 @@
-﻿param(
+param(
     [ValidateSet('win-x64','linux-x64','macos-arm64')][string]$Target = 'win-x64',
     [string]$Sdk = 'D:/project/zan-lang'
 )
@@ -7,7 +7,7 @@ Push-Location "$PSScriptRoot/.."
 try {
     $opts = @('--auto-stdlib', '--pkg-dir', "$Sdk/packages", '--target', $Target,
               '--publish', '-Oz', '--strip', '--no-runtime-from-source',
-              '--no-strict-null', '--no-strict-sendable',
+              '--no-strict-null',
               '--embed', 'src/DiskButler.html=src/DiskButler.html',
               '--embed', 'rules/knowledge.json=rules/knowledge.json',
               '--embed', 'assets=assets')

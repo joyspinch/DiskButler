@@ -267,13 +267,14 @@ partial class DiskButler {
             ids.Add(pendingAdvisorCleanIds[i]);
         }
         pendingAdvisorCleanIds.Clear();
+        SendBox<List<string>> idsBox = new SendBox<List<string>>(ids);
         advisorActionHint = "正在安全清理 " + Convert.ToString(ids.Count) + " 项垃圾...";
         globalStatus = advisorActionHint;
         App app = this.GetApp();
         app.RequestRedraw();
 
         Thread.Start(() => {
-            CleanupReport rep = CleanupEngine.RunCleanup(ids, false);
+            CleanupReport rep = CleanupEngine.RunCleanup(idsBox.Unwrap(), false);
             app.Post(() => {
                 writeBusy = false;
                 string msg = CleanupSummary(rep);

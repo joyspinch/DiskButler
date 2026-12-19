@@ -540,13 +540,7 @@ public partial class PlatformFs {
 
         int total = subDirs.Count;
         int workers = total < maxWorkers ? total : maxWorkers;
-        object sync = new object();
-        int[] q = new int[2];
-        q[0] = 0;
-        q[1] = workers;
-        long[] acc = new long[2];
-        acc[0] = directBytes;
-        acc[1] = directFiles;
+        SubtreeMeasurePool pool = new SubtreeMeasurePool(subDirs, workers, directBytes, directFiles);
 
         for (int w = 0; w < workers; w = w + 1) {
             Thread.Start(() => {
@@ -554,34 +548,20 @@ public partial class PlatformFs {
                 long localB = 0L;
                 long localF = 0L;
                 while (true) {
-                    int idx = -1;
-                    lock (sync) {
-                        if (q[0] < total) {
-                            idx = q[0];
-                            q[0] = q[0] + 1;
-                        }
-                    }
-                    if (idx < 0) { break; }
+                    string dir = pool.NextDir();
+                    if (dir == "") { break; }
                     if (token != null && token.IsCancellationRequested) { break; }
-                    PlatformFs.FastMeasureSubtree(subDirs[idx], cutoffTicks, token, bf);
+                    PlatformFs.FastMeasureSubtree(dir, cutoffTicks, token, bf);
                     localB = localB + bf[0];
                     localF = localF + bf[1];
                 }
-                lock (sync) {
-                    acc[0] = acc[0] + localB;
-                    acc[1] = acc[1] + localF;
-                    q[1] = q[1] - 1;
-                }
+                pool.CommitWorker(localB, localF);
             });
         }
-        while (true) {
-            int rem = 0;
-            lock (sync) { rem = q[1]; }
-            if (rem <= 0) { break; }
+        while (pool.RemainingWorkers() > 0) {
             Thread.Sleep(8);
         }
-        outBytesFiles[0] = acc[0];
-        outBytesFiles[1] = acc[1];
+        pool.CopyTotals(outBytesFiles);
     }
 
     // 复制文件并保留元数据（通过 CopyFileExW）
@@ -986,5 +966,52 @@ public partial class PlatformFs {
         #else
         return PlatformFs.PosixSetFileLastWriteTicks(path, fileTimeTicks);
         #endif
+    }
+}
+
+[ThreadSafe]
+sealed class SubtreeMeasurePool {
+    private readonly object sync;
+    private readonly List<string> subDirs;
+    private int nextIdx;
+    private int activeWorkers;
+    private long totalBytes;
+    private long totalFiles;
+
+    public SubtreeMeasurePool(List<string> subDirs, int workers, long initBytes, long initFiles) {
+        this.sync = new object();
+        this.subDirs = subDirs;
+        this.nextIdx = 0;
+        this.activeWorkers = workers;
+        this.totalBytes = initBytes;
+        this.totalFiles = initFiles;
+    }
+
+    public string NextDir() {
+        lock (this.sync) {
+            if (this.nextIdx >= this.subDirs.Count) { return ""; }
+            string d = this.subDirs[this.nextIdx];
+            this.nextIdx = this.nextIdx + 1;
+            return d;
+        }
+    }
+
+    public void CommitWorker(long bytes, long files) {
+        lock (this.sync) {
+            this.totalBytes = this.totalBytes + bytes;
+            this.totalFiles = this.totalFiles + files;
+            this.activeWorkers = this.activeWorkers - 1;
+        }
+    }
+
+    public int RemainingWorkers() {
+        lock (this.sync) { return this.activeWorkers; }
+    }
+
+    public void CopyTotals(long[] outBytesFiles) {
+        lock (this.sync) {
+            outBytesFiles[0] = this.totalBytes;
+            outBytesFiles[1] = this.totalFiles;
+        }
     }
 }

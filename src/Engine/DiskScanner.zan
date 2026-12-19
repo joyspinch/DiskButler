@@ -49,43 +49,12 @@ public class DiskScanner {
         if (clean.EndsWith(PlatformPaths.Separator()) && !PlatformPaths.IsRoot(clean)) {
             clean = clean.Substring(0, clean.Length - PlatformPaths.Separator().Length);
         }
-        ScanProgress prog = new ScanProgress();
-        prog.phase = "scanning";
-        prog.currentPath = clean;
-        object progSync = new object();
-        long[] lastReportMs = new long[1];
-        lastReportMs[0] = DateTime.GetCurrentUnixMilliseconds();
+        ScanProgressReporter reporter = new ScanProgressReporter(clean);
 
         // 若 maxDepth <= 1 或目录极小，直接快速扫描；否则用二级任务拆分 + 8 线程并发
-        ScanNode root = DiskScanner.ScanParallelRoot(clean, maxDepth, token, prog, progSync, lastReportMs, onProgress);
-        prog.done = true;
-        prog.phase = "done";
-        if (onProgress != null) { onProgress(prog); }
+        ScanNode root = DiskScanner.ScanParallelRoot(clean, maxDepth, token, reporter, onProgress);
+        reporter.Finish(onProgress);
         return root;
-    }
-
-    private static void ReportProgressThrottled(
-        ScanProgress prog, object progSync, long[] lastReportMs,
-        string path, long addBytes, long addFiles, Action<ScanProgress> onProgress) {
-        ScanProgress snap = null;
-        lock (progSync) {
-            prog.bytesScanned = prog.bytesScanned + addBytes;
-            prog.filesScanned = prog.filesScanned + addFiles;
-            if (onProgress != null) {
-                long now = DateTime.GetCurrentUnixMilliseconds();
-                if (now - lastReportMs[0] >= 150L) {
-                    lastReportMs[0] = now;
-                    prog.currentPath = path;
-                    snap = new ScanProgress();
-                    snap.phase = prog.phase;
-                    snap.currentPath = prog.currentPath;
-                    snap.bytesScanned = prog.bytesScanned;
-                    snap.filesScanned = prog.filesScanned;
-                    snap.done = prog.done;
-                }
-            }
-        }
-        if (snap != null && onProgress != null) { onProgress(snap); }
     }
 
     private static ScanNode MakeReparseStub(string childName, string childPath) {
@@ -111,9 +80,7 @@ public class DiskScanner {
         string rootDir,
         int maxDepth,
         CancellationToken token,
-        ScanProgress prog,
-        object progSync,
-        long[] lastReportMs,
+        ScanProgressReporter reporter,
         Action<ScanProgress> onProgress) {
         ScanNode root = new ScanNode();
         root.path = rootDir;
@@ -201,7 +168,7 @@ public class DiskScanner {
                 }
             }
         }
-        DiskScanner.ReportProgressThrottled(prog, progSync, lastReportMs, rootDir, rootDirectBytes, (long)rootDirectFiles, onProgress);
+        reporter.ReportThrottled(rootDir, rootDirectBytes, (long)rootDirectFiles, onProgress);
 
         // 展开第二层（轻量列出 level1Dirs 的直接子项），生成细粒度并行任务队列
         List<ScanNode> workTargets = new List<ScanNode>();
@@ -293,37 +260,22 @@ public class DiskScanner {
         int jobCount = workTargets.Count;
         if (jobCount > 0) {
             int workers = jobCount < DiskScanner.WORKER_THREADS ? jobCount : DiskScanner.WORKER_THREADS;
-            object qSync = new object();
-            int[] qState = new int[2]; // [0]=nextIdx, [1]=activeWorkers
-            qState[0] = 0;
-            qState[1] = workers;
+            ScanWorkPool pool = new ScanWorkPool(workTargets, workDepths, workers);
 
             for (int w = 0; w < workers; w = w + 1) {
                 Thread.Start(() => {
                     while (true) {
-                        int idx = -1;
-                        lock (qSync) {
-                            if (qState[0] < jobCount) {
-                                idx = qState[0];
-                                qState[0] = qState[0] + 1;
-                            }
-                        }
-                        if (idx < 0) { break; }
+                        ScanNode target = null;
+                        int dep = 0;
+                        if (!pool.TryNext(out target, out dep)) { break; }
                         if (token != null && token.IsCancellationRequested) { break; }
-                        ScanNode target = workTargets[idx];
-                        int dep = workDepths[idx];
-                        DiskScanner.PopulateSubtree(target, dep, maxDepth, token, prog, progSync, lastReportMs, onProgress);
+                        DiskScanner.PopulateSubtree(target, dep, maxDepth, token, reporter, onProgress);
                     }
-                    lock (qSync) {
-                        qState[1] = qState[1] - 1;
-                    }
+                    pool.WorkerDone();
                 });
             }
 
-            while (true) {
-                int rem = 0;
-                lock (qSync) { rem = qState[1]; }
-                if (rem <= 0) { break; }
+            while (pool.RemainingWorkers() > 0) {
                 Thread.Sleep(12);
             }
         }
@@ -362,9 +314,7 @@ public class DiskScanner {
         int depth,
         int maxDepth,
         CancellationToken token,
-        ScanProgress prog,
-        object progSync,
-        long[] lastReportMs,
+        ScanProgressReporter reporter,
         Action<ScanProgress> onProgress) {
         if (token != null && token.IsCancellationRequested) { return; }
 
@@ -382,7 +332,7 @@ public class DiskScanner {
                 node.friendlyName = kh.friendlyName;
                 node.description = kh.description;
             }
-            DiskScanner.ReportProgressThrottled(prog, progSync, lastReportMs, node.path, bf[0], bf[1], onProgress);
+            reporter.ReportThrottled(node.path, bf[0], bf[1], onProgress);
             return;
         }
 
@@ -420,7 +370,7 @@ public class DiskScanner {
                     sub.name = childName;
                     sub.path = childPath;
                     sub.isDir = true;
-                    DiskScanner.PopulateSubtree(sub, depth + 1, maxDepth, token, prog, progSync, lastReportMs, onProgress);
+                    DiskScanner.PopulateSubtree(sub, depth + 1, maxDepth, token, reporter, onProgress);
                     totalBytes = totalBytes + sub.size;
                     files = files + sub.fileCount;
                     children.Add(sub);
@@ -460,7 +410,7 @@ public class DiskScanner {
         }
 
         if (directFiles > 0) {
-            DiskScanner.ReportProgressThrottled(prog, progSync, lastReportMs, node.path, directBytes, (long)directFiles, onProgress);
+            reporter.ReportThrottled(node.path, directBytes, (long)directFiles, onProgress);
         }
         node.size = totalBytes;
         node.fileCount = files;
@@ -691,5 +641,93 @@ public class DiskScanner {
             }
         }
         return n;
+    }
+}
+
+[ThreadSafe]
+sealed class ScanProgressReporter {
+    private readonly object sync;
+    private readonly ScanProgress prog;
+    private long lastReportMs;
+
+    public ScanProgressReporter(string rootPath) {
+        this.sync = new object();
+        this.prog = new ScanProgress();
+        this.prog.phase = "scanning";
+        this.prog.currentPath = rootPath;
+        this.lastReportMs = DateTime.GetCurrentUnixMilliseconds();
+    }
+
+    public void ReportThrottled(string path, long addBytes, long addFiles, Action<ScanProgress> onProgress) {
+        ScanProgress snap = null;
+        lock (this.sync) {
+            this.prog.bytesScanned = this.prog.bytesScanned + addBytes;
+            this.prog.filesScanned = this.prog.filesScanned + addFiles;
+            if (onProgress != null) {
+                long now = DateTime.GetCurrentUnixMilliseconds();
+                if (now - this.lastReportMs >= 150L) {
+                    this.lastReportMs = now;
+                    this.prog.currentPath = path;
+                    snap = new ScanProgress();
+                    snap.phase = this.prog.phase;
+                    snap.currentPath = this.prog.currentPath;
+                    snap.bytesScanned = this.prog.bytesScanned;
+                    snap.filesScanned = this.prog.filesScanned;
+                    snap.done = this.prog.done;
+                }
+            }
+        }
+        if (snap != null && onProgress != null) { onProgress(snap); }
+    }
+
+    public void Finish(Action<ScanProgress> onProgress) {
+        ScanProgress snap = null;
+        lock (this.sync) {
+            this.prog.done = true;
+            this.prog.phase = "done";
+            snap = this.prog;
+        }
+        if (onProgress != null) { onProgress(snap); }
+    }
+}
+
+[ThreadSafe]
+sealed class ScanWorkPool {
+    private readonly object sync;
+    private readonly List<ScanNode> targets;
+    private readonly List<int> depths;
+    private int nextIdx;
+    private int activeWorkers;
+
+    public ScanWorkPool(List<ScanNode> targets, List<int> depths, int workers) {
+        this.sync = new object();
+        this.targets = targets;
+        this.depths = depths;
+        this.nextIdx = 0;
+        this.activeWorkers = workers;
+    }
+
+    public bool TryNext(out ScanNode target, out int depth) {
+        lock (this.sync) {
+            if (this.nextIdx >= this.targets.Count) {
+                target = null;
+                depth = 0;
+                return false;
+            }
+            target = this.targets[this.nextIdx];
+            depth = this.depths[this.nextIdx];
+            this.nextIdx = this.nextIdx + 1;
+            return true;
+        }
+    }
+
+    public void WorkerDone() {
+        lock (this.sync) {
+            this.activeWorkers = this.activeWorkers - 1;
+        }
+    }
+
+    public int RemainingWorkers() {
+        lock (this.sync) { return this.activeWorkers; }
     }
 }

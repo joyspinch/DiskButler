@@ -58,7 +58,7 @@ COMMON_FLAGS=(
     --pkg-dir "$PKG_DIR"
     --embed "rules/knowledge.json=rules/knowledge.json"
     --no-strict-null
-    --no-strict-sendable
+    --strict-sendable
     "$OPT_LEVEL"
 )
 

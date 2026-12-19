@@ -54,31 +54,30 @@ partial class DiskButler {
         if (scene != null) { scene.SetProp("src", "assets/crush/" + Convert.ToString(frame) + ".png"); }
     }
 
-    // 每帧独立捕获序号。只在主线程更新插画，切页或停止后忽略队列中的旧帧。
-    void PostCrushFrame(App app, CancellationToken token, int frame) {
-        app.Post(() => {
-            if (token.IsCancellationRequested || !crushBusy || activeTab != 7) { return; }
-            if (frame == 6) {
-                if (!crushDemo) { crushKicker = "垃圾粉碎机   /   处理中"; }
-                crushTitle = crushDemo ? "准备出拳" : "正在清理旧缓存";
-                crushNote = crushDemo ? "只演示动画，不会删除任何文件。" : "保留最近七天内修改过的缓存。";
+    // 只在主线程更新插画，切页或停止后忽略队列中的旧帧。
+    void ApplyCrushFrame(CancellationToken token, int frame) {
+        if (token.IsCancellationRequested || !crushBusy || activeTab != 7) { return; }
+        if (frame == 6) {
+            if (!crushDemo) { crushKicker = "垃圾粉碎机   /   处理中"; }
+            crushTitle = crushDemo ? "准备出拳" : "正在清理旧缓存";
+            crushNote = crushDemo ? "只演示动画，不会删除任何文件。" : "保留最近七天内修改过的缓存。";
+        }
+        if (frame == 9) {
+            crushTitle = crushDemo ? "命中！" : "旧缓存已粉碎！";
+            #if WINDOWS
+            if (crushSound) {
+                Thread.Start(() => {
+                    try {
+                        byte[] wav = File.ReadAllBytes("assets/crush/hit.wav");
+                        if (wav != null && wav.Length > 44) { DiskButler.PlayCrushSound(wav, (nint)0, 6); }
+                    } catch (Exception) { }
+                });
             }
-            if (frame == 9) {
-                crushTitle = crushDemo ? "命中！" : "旧缓存已粉碎！";
-                #if WINDOWS
-                if (crushSound) {
-                    Thread.Start(() => {
-                        try {
-                            byte[] wav = File.ReadAllBytes("assets/crush/hit.wav");
-                            if (wav != null && wav.Length > 44) { DiskButler.PlayCrushSound(wav, (nint)0, 6); }
-                        } catch (Exception) { }
-                    });
-                }
-                #endif
-            }
-            if (crushMotion) { ShowCrushFrame(frame); }
-            app.RequestRedraw();
-        });
+            #endif
+        }
+        if (crushMotion) { ShowCrushFrame(frame); }
+        App app = this.GetApp();
+        if (app != null) { app.RequestRedraw(); }
     }
 
     void StopCrush() {
@@ -105,6 +104,7 @@ partial class DiskButler {
         }
         CachePlan approved = cachePlan;
         cachePlan = null;
+        SendBox<CachePlan> approvedBox = new SendBox<CachePlan>(approved);
         smashPercent = 0;
         crushDemo = demo;
         crushStopLabel = demo ? "停止试玩" : "停止优化";
@@ -125,11 +125,14 @@ partial class DiskButler {
             // 预留停止时间。演示完全绕过文件引擎，真实命中只在系统确认删除后播放。
             for (int i = 1; i <= 6 && !token.IsCancellationRequested; i = i + 1) {
                 Thread.Sleep(demo ? 70 : 260);
-                if (animate || i == 6) { PostCrushFrame(app, token, i); }
+                if (animate || i == 6) {
+                    int frame = i;
+                    app.Post(() => { ApplyCrushFrame(token, frame); });
+                }
             }
             CleanupReport result = new CleanupReport();
             if (!demo && !token.IsCancellationRequested) {
-                result = approved.Apply(token, (CacheProgress p) => {
+                result = approvedBox.Unwrap().Apply(token, (CacheProgress p) => {
                     app.Post(() => {
                         if (crushBusy && !token.IsCancellationRequested && smashCount > 0) {
                             smashPercent = (int)((long)p.files * 100L / (long)smashCount);
@@ -144,7 +147,10 @@ partial class DiskButler {
             }
             if (demo || result.deletedFiles > 0) {
                 for (int k = 7; k <= 21 && !token.IsCancellationRequested; k = k + 1) {
-                    if (animate || k == 9) { PostCrushFrame(app, token, k); }
+                    if (animate || k == 9) {
+                        int frame = k;
+                        app.Post(() => { ApplyCrushFrame(token, frame); });
+                    }
                     if (animate) { Thread.Sleep(k == 9 ? 104 : (k < 12 ? 35 : 49)); }
                 }
             }

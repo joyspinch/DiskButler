@@ -89,10 +89,12 @@ partial class DiskButler {
         App app = this.GetApp();
         app.RequestRedraw();
 
-        List<MigrationCandidate> cands = cachedCandidates;
+        List<MigrationCandidate> cands = new List<MigrationCandidate>();
+        for (int i = 0; i < cachedCandidates.Count; i = i + 1) { cands.Add(cachedCandidates[i]); }
+        SendBox<List<MigrationCandidate>> candsBox = new SendBox<List<MigrationCandidate>>(cands);
         Thread.Start(() => {
             long t0 = DateTime.GetCurrentUnixMilliseconds();
-            MigrationEngine.MeasureCandidatesParallel(cands, tok, (int idx, long sz) => {
+            MigrationEngine.MeasureCandidatesParallel(candsBox.Unwrap(), tok, (int idx, long sz) => {
                 string txt = DiskScanner.FormatBytes(sz);
                 app.Post(() => {
                     if (idx >= 0 && idx < candidateRows.Count) {
@@ -308,6 +310,7 @@ partial class DiskButler {
         for (int i = 0; i < migBlockingPids.Count; i = i + 1) {
             pidsCopy.Add(migBlockingPids[i]);
         }
+        SendBox<List<int>> pidsBox = new SendBox<List<int>>(pidsCopy);
         ResetMigrationReview();
         int version = checkVersion;
         string src = migSrcPath;
@@ -320,7 +323,7 @@ partial class DiskButler {
         app.RequestRedraw();
 
         Thread.Start(() => {
-            ProcessCloseReport crep = MigrationEngine.CloseBlockingProcesses(pidsCopy, 2000);
+            ProcessCloseReport crep = MigrationEngine.CloseBlockingProcesses(pidsBox.Unwrap(), 2000);
             MigrationPlan recheck = MigrationEngine.Preflight(src, dst, strat, hint);
             app.Post(() => {
                 if (version != checkVersion) { return; }

@@ -277,19 +277,25 @@ partial class DiskButler {
         pendingFiles = new List<string>();
         pendingSizes = new List<long>();
         pendingTimes = new List<long>();
+        SendBox<List<string>> pathsBox = new SendBox<List<string>>(paths);
+        SendBox<List<long>> sizesBox = new SendBox<List<long>>(sizes);
+        SendBox<List<long>> timesBox = new SendBox<List<long>>(times);
         largeSummaryText = folder == "" ? "正在移入" + PlatformPaths.TrashName() : "正在整理文件，跨盘复制后会逐字节核对…";
         App app = this.GetApp();
         app.RequestRedraw();
         Thread.Start(() => {
+            List<string> pList = pathsBox.Unwrap();
+            List<long> sList = sizesBox.Unwrap();
+            List<long> tList = timesBox.Unwrap();
             LargeFileActionReport rep = new LargeFileActionReport();
-            for (int i = 0; i < paths.Count; i = i + 1) {
-                if (!PlatformFs.IsPlainFile(paths[i]) || File.GetSize64(paths[i]) != sizes[i]
-                    || (times[i] > 0L && PlatformFs.ModifiedSeconds(paths[i]) != times[i])) {
-                    rep.message = "文件已变化，本次未执行，请重新扫描：" + paths[i]; break;
+            for (int i = 0; i < pList.Count; i = i + 1) {
+                if (!PlatformFs.IsPlainFile(pList[i]) || File.GetSize64(pList[i]) != sList[i]
+                    || (tList[i] > 0L && PlatformFs.ModifiedSeconds(pList[i]) != tList[i])) {
+                    rep.message = "文件已变化，本次未执行，请重新扫描：" + pList[i]; break;
                 }
             }
             if (rep.message == "") {
-                rep = folder == "" ? LargeFileEngine.MoveFilesToRecycleBin(paths) : LargeFileEngine.MoveIntoFolder(paths, folder, true);
+                rep = folder == "" ? LargeFileEngine.MoveFilesToRecycleBin(pList) : LargeFileEngine.MoveIntoFolder(pList, folder, true);
             }
             app.Post(() => {
                 writeBusy = false;

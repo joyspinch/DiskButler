@@ -1,0 +1,18 @@
+using System;
+
+namespace DiskButler.Models;
+
+// 跨线程单向所有权移交容器：仅用于主线程将已脱离或独立拷贝的快照移交给单一后台线程，
+// 移交后调用方不再读写内部引用，以此满足 Zan 严格 Sendable（--strict-sendable）检查。
+[ThreadSafe]
+public sealed class SendBox<T> {
+    private readonly T value;
+
+    public SendBox(T value) {
+        this.value = value;
+    }
+
+    public T Unwrap() {
+        return this.value;
+    }
+}

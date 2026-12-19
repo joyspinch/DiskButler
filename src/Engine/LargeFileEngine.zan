@@ -189,17 +189,12 @@ public class LargeFileEngine {
         // 展开前两层目录形成并行任务队列
         LargeFileEngine.ExpandSeedDirs(clean, minBytes, nowTicks, 0, 2, seeds, directHits);
 
-        object sync = new object();
         for (int i = 0; i < directHits.Count; i = i + 1) { results.Add(directHits[i]); }
 
         int totalSeeds = seeds.Count;
         if (totalSeeds > 0) {
             int workers = totalSeeds < LargeFileEngine.WORKER_THREADS ? totalSeeds : LargeFileEngine.WORKER_THREADS;
-            int[] q = new int[2];
-            q[0] = 0;
-            q[1] = workers;
-            long[] stats = new long[3]; // [0]=scannedFiles, [1]=foundBytes, [2]=lastReportMs
-            stats[2] = DateTime.GetCurrentUnixMilliseconds();
+            LargeFileWorkPool pool = new LargeFileWorkPool(seeds, results, workers);
 
             for (int w = 0; w < workers; w = w + 1) {
                 Thread.Start(() => {
@@ -211,32 +206,13 @@ public class LargeFileEngine {
                     #endif
                     try {
                         while (true) {
-                            int idx = -1;
-                            lock (sync) {
-                                if (q[0] < totalSeeds) {
-                                    idx = q[0];
-                                    q[0] = q[0] + 1;
-                                }
-                            }
-                            if (idx < 0) { break; }
+                            string seed = pool.NextSeed();
+                            if (seed == "") { break; }
                             if (token != null && token.IsCancellationRequested) { break; }
                             long scanned = LargeFileEngine.ScanSubtreeForLarge(
-                                seeds[idx], minBytes, nowTicks, token, findData, localHits);
+                                seed, minBytes, nowTicks, token, findData, localHits);
                             if (onProgress != null) {
-                                int hitCnt = 0;
-                                long hitBytes = 0L;
-                                bool shouldFire = false;
-                                lock (sync) {
-                                    stats[0] = stats[0] + scanned;
-                                    long now = DateTime.GetCurrentUnixMilliseconds();
-                                    if (now - stats[2] >= 160L) {
-                                        stats[2] = now;
-                                        shouldFire = true;
-                                        hitCnt = results.Count + localHits.Count;
-                                        hitBytes = stats[0];
-                                    }
-                                }
-                                if (shouldFire) { onProgress(hitCnt, hitBytes); }
+                                pool.ReportBatch(scanned, localHits.Count, onProgress);
                             }
                         }
                     } finally {
@@ -244,16 +220,10 @@ public class LargeFileEngine {
                         NativeMemory.Free(findData);
                         #endif
                     }
-                    lock (sync) {
-                        for (int k = 0; k < localHits.Count; k = k + 1) { results.Add(localHits[k]); }
-                        q[1] = q[1] - 1;
-                    }
+                    pool.CommitWorker(localHits);
                 });
             }
-            while (true) {
-                int rem = 0;
-                lock (sync) { rem = q[1]; }
-                if (rem <= 0) { break; }
+            while (pool.RemainingWorkers() > 0) {
                 Thread.Sleep(12);
             }
         }
@@ -554,5 +524,63 @@ public class LargeFileEngine {
             if (PlatformFs.GetFileAttrs(next) == -1) { return next; }
         }
         return "";
+    }
+}
+
+[ThreadSafe]
+sealed class LargeFileWorkPool {
+    private readonly object sync;
+    private readonly List<string> seeds;
+    private readonly List<LargeFileItem> results;
+    private int nextIdx;
+    private int activeWorkers;
+    private long scannedFiles;
+    private long lastReportMs;
+
+    public LargeFileWorkPool(List<string> seeds, List<LargeFileItem> results, int workers) {
+        this.sync = new object();
+        this.seeds = seeds;
+        this.results = results;
+        this.nextIdx = 0;
+        this.activeWorkers = workers;
+        this.scannedFiles = 0L;
+        this.lastReportMs = DateTime.GetCurrentUnixMilliseconds();
+    }
+
+    public string NextSeed() {
+        lock (this.sync) {
+            if (this.nextIdx >= this.seeds.Count) { return ""; }
+            string s = this.seeds[this.nextIdx];
+            this.nextIdx = this.nextIdx + 1;
+            return s;
+        }
+    }
+
+    public void ReportBatch(long scanned, int localHitCount, Action<int, long> onProgress) {
+        int hitCnt = 0;
+        long totalScanned = 0L;
+        bool shouldFire = false;
+        lock (this.sync) {
+            this.scannedFiles = this.scannedFiles + scanned;
+            long now = DateTime.GetCurrentUnixMilliseconds();
+            if (now - this.lastReportMs >= 160L) {
+                this.lastReportMs = now;
+                shouldFire = true;
+                hitCnt = this.results.Count + localHitCount;
+                totalScanned = this.scannedFiles;
+            }
+        }
+        if (shouldFire && onProgress != null) { onProgress(hitCnt, totalScanned); }
+    }
+
+    public void CommitWorker(List<LargeFileItem> localHits) {
+        lock (this.sync) {
+            for (int k = 0; k < localHits.Count; k = k + 1) { this.results.Add(localHits[k]); }
+            this.activeWorkers = this.activeWorkers - 1;
+        }
+    }
+
+    public int RemainingWorkers() {
+        lock (this.sync) { return this.activeWorkers; }
     }
 }
