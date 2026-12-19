@@ -74,6 +74,8 @@ partial class DiskButler {
         pendingAdvisorCleanIds.Clear();
         SetVisible("AdvisorConfirmBar", false);
         advisorBusy = true;
+        advisorGen = advisorGen + 1;
+        int gen = advisorGen;
         advisorCts = new CancellationTokenSource();
         CancellationToken tok = advisorCts.Token;
         string drvTag = TargetDriveShortTag();
@@ -87,7 +89,9 @@ partial class DiskButler {
         Thread.Start(() => {
             long t0 = DateTime.GetCurrentUnixMilliseconds();
             AdvisorReport rep = DiskAdvisor.RunFullCheckup(drvTag, tok, (string phase) => {
+                if (tok.IsCancellationRequested) { return; }
                 app.Post(() => {
+                    if (gen != advisorGen || tok.IsCancellationRequested) { return; }
                     advisorSubtitle = phase;
                     globalStatus = phase;
                     app.RequestRedraw();
@@ -95,6 +99,7 @@ partial class DiskButler {
             });
             long elapsed = DateTime.GetCurrentUnixMilliseconds() - t0;
             app.Post(() => {
+                if (gen != advisorGen) { return; }
                 advisorBusy = false;
                 if (tok.IsCancellationRequested) {
                     advisorSubtitle = "体检已停止，可随时再次点击「一键体检」";

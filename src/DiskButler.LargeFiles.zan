@@ -36,6 +36,8 @@ partial class DiskButler {
         pendingFiles.Clear();
         SetVisible("LargeConfirmBar", false);
         largeBusy = true;
+        largeGen = largeGen + 1;
+        int gen = largeGen;
         largeCts = new CancellationTokenSource();
         CancellationToken tok = largeCts.Token;
         string root = largeRootPath != "" ? largeRootPath : PlatformPaths.DefaultScanRoot();
@@ -55,14 +57,17 @@ partial class DiskButler {
         Thread.Start(() => {
             long t0 = DateTime.GetCurrentUnixMilliseconds();
             List<LargeFileItem> found = LargeFileEngine.ScanLargeFiles(root, minB, tok, (int hits, long scanned) => {
+                if (tok.IsCancellationRequested) { return; }
                 string msg = "8 核并行排查中：已扫描 " + Convert.ToString(scanned) + " 个文件，正在筛选归类大文件...";
                 app.Post(() => {
+                    if (gen != largeGen || tok.IsCancellationRequested) { return; }
                     largeSummaryText = msg;
                     app.RequestRedraw();
                 });
             });
             long elapsed = DateTime.GetCurrentUnixMilliseconds() - t0;
             app.Post(() => {
+                if (gen != largeGen) { return; }
                 largeBusy = false;
                 if (tok.IsCancellationRequested) {
                     largeSummaryText = "大文件扫描已手动停止";

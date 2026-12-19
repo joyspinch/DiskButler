@@ -189,6 +189,11 @@ partial class DiskButler {
         int idx = ((SelectBox)drvCtl).Value.Get();
         if (idx < 0 || idx >= driveRoots.Count) { return; }
         string drv = driveRoots[idx];
+        if (scanBusy && scanCts != null) {
+            scanCts.Cancel();
+            scanBusy = false;
+        }
+        scanGen = scanGen + 1;
         selectedTargetPath = drv;
         DiskUsage u = PlatformFs.VolumeUsage(selectedTargetPath);
         if (u.totalBytes > 0) {
@@ -385,6 +390,8 @@ partial class DiskButler {
         string root = selectedTargetPath;
         if (root == null || root == "") { root = PlatformPaths.DefaultScanRoot(); }
         scanBusy = true;
+        scanGen = scanGen + 1;
+        int gen = scanGen;
         scanCts = new CancellationTokenSource();
         CancellationToken tok = scanCts.Token;
         cacheBadgeText = "8 核并行扫描中...";
@@ -397,12 +404,14 @@ partial class DiskButler {
         Thread.Start(() => {
             long t0 = DateTime.GetCurrentUnixMilliseconds();
             ScanNode tree = DiskScanner.Scan(root, DiskScanner.MAX_DEPTH, tok, (ScanProgress p) => {
+                if (tok.IsCancellationRequested) { return; }
                 long elapsedMs = DateTime.GetCurrentUnixMilliseconds() - t0;
                 long fps = elapsedMs > 0L ? (p.filesScanned * 1000L / elapsedMs) : 0L;
                 string msg = "并行扫描 " + Convert.ToString(p.filesScanned) + " 文件 · "
                     + DiskScanner.FormatBytes(p.bytesScanned) + "（" + Convert.ToString(fps) + " 文件/秒）";
                 string cur = p.currentPath;
                 app.Post(() => {
+                    if (gen != scanGen || tok.IsCancellationRequested) { return; }
                     scanSummaryText = msg;
                     globalStatus = cur;
                     app.RequestRedraw();
@@ -413,6 +422,7 @@ partial class DiskButler {
                 DiskScanner.SaveCache(root, tree);
             }
             app.Post(() => {
+                if (gen != scanGen) { return; }
                 scanBusy = false;
                 if (tok.IsCancellationRequested) {
                     cacheBadgeText = "扫描已停止";
@@ -598,12 +608,14 @@ partial class DiskButler {
             return;
         }
         string subPath = sel.path;
+        int gen = scanGen;
         App app = this.GetApp();
         globalStatus = "正在并行下钻扫描：" + subPath;
         app.RequestRedraw();
         Thread.Start(() => {
             ScanNode sub = DiskScanner.Scan(subPath, 2, null, null);
             app.Post(() => {
+                if (gen != scanGen) { return; }
                 ScanNode? latestView = currentViewNode;
                 if (sub != null) {
                     if (latestView != null) { navStack.Add(latestView); }

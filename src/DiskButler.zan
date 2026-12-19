@@ -248,6 +248,7 @@ partial class DiskButler : Form {
     DataGrid<AdvisorRowVm> advisorGrid;
     List<string> pendingAdvisorCleanIds = new List<string>();
     CancellationTokenSource advisorCts;
+    int advisorGen = 0;
     bool advisorBusy = false;
     bool advisorScanned = false;
 
@@ -282,6 +283,7 @@ partial class DiskButler : Form {
     ScanNode? selectedDetailNode;
     List<ScanNode> navStack = new List<ScanNode>();
     CancellationTokenSource scanCts;
+    int scanGen = 0;
     bool scanBusy = false;
 
     // ---- 页面 2：系统盘清理 ----
@@ -315,6 +317,7 @@ partial class DiskButler : Form {
     DataGrid<CleanupRowVm> cleanupGrid;
     long cleanupScannedTotal = 0L;
     CancellationTokenSource cleanCts;
+    int cleanGen = 0;
     bool cleanBusy = false;
     bool cleanupPrepared = false;
 
@@ -331,6 +334,7 @@ partial class DiskButler : Form {
     List<LargeFileRowVm> largeFileRows = new List<LargeFileRowVm>();
     DataGrid<LargeFileRowVm> largeFilesGrid;
     CancellationTokenSource largeCts;
+    int largeGen = 0;
     bool largeBusy = false;
 
     // ---- 页面 4：空间搬家 ----

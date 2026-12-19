@@ -128,6 +128,8 @@ partial class DiskButler {
         pendingAdvisorCleanIds.Clear();
         advisorScanned = false;
         cleanBusy = true;
+        cleanGen = cleanGen + 1;
+        int gen = cleanGen;
         cleanupPrepared = true;
         cleanupScannedTotal = 0L;
         cleanCts = new CancellationTokenSource();
@@ -154,7 +156,9 @@ partial class DiskButler {
         long t0 = DateTime.GetCurrentUnixMilliseconds();
         Thread.Start(() => {
             CleanupEngine.ScanWithProgress(tok, (CleanupItem it) => {
+                if (tok.IsCancellationRequested) { return; }
                 app.Post(() => {
+                    if (gen != cleanGen || tok.IsCancellationRequested) { return; }
                     runningTotal[0] = runningTotal[0] + it.size;
                     cleanupScannedTotal = runningTotal[0];
                     CleanupRowVm vm = new CleanupRowVm();
@@ -182,8 +186,9 @@ partial class DiskButler {
                     app.RequestRedraw();
                 });
             }, (int finished, int total, string label) => {
+                if (tok.IsCancellationRequested) { return; }
                 app.Post(() => {
-                    if (tok.IsCancellationRequested || !cleanBusy) { return; }
+                    if (gen != cleanGen || tok.IsCancellationRequested || !cleanBusy) { return; }
                     if (total > 0) {
                         int pct = finished * 100 / total;
                         if (pct < manualScanPercent) { return; }
@@ -197,6 +202,7 @@ partial class DiskButler {
                 SystemSpecialStatus sp = inspectTools ? CleanupEngine.InspectSystemSpecials() : null;
                 long elapsed = DateTime.GetCurrentUnixMilliseconds() - t0;
                 app.Post(() => {
+                    if (gen != cleanGen) { return; }
                     SetVisible("ManualScanStatus", false);
                     SetVisible("StopCleanBtn", false);
                     SetVisible("ScanCleanBtn", true);
@@ -219,6 +225,7 @@ partial class DiskButler {
                 });
             } else {
                 app.Post(() => {
+                    if (gen != cleanGen) { return; }
                     SetVisible("ManualScanStatus", false);
                     SetVisible("StopCleanBtn", false);
                     SetVisible("ScanCleanBtn", true);
