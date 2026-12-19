@@ -1,0 +1,209 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Desktop.Management;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Workplace;
+using Zan.Gui.Charts;
+using Zan.Gui.DataTable;
+using DiskButler.Models;
+using DiskButler.Platform;
+using DiskButler.Engine;
+
+partial class DiskButler {
+    // ==================== 页面 5 & 6：启动管理 / 内存体检 ====================
+
+    void OnRefreshAudit() {
+        auditLoaded = true;
+        startupSummaryText = "正在扫描开机启动项...";
+        memorySummaryText = "正在采样物理内存与页面文件...";
+        App app = this.GetApp();
+        app.RequestRedraw();
+
+        Thread.Start(() => {
+            MemoryStatus mem = Memory.GetStatus();
+            List<StartupAuditItem> starts = SystemAudit.ListStartupItems();
+            List<ProcessMemoryItem> procs = SystemAudit.TopMemoryProcesses();
+            app.Post(() => {
+                long used = mem.totalPhys - mem.availPhys;
+                memUsagePct = mem.usagePercent;
+                memUsageText = DiskScanner.FormatBytes(used) + " / " + DiskScanner.FormatBytes(mem.totalPhys)
+                    + " (" + Convert.ToString(mem.usagePercent) + "%)";
+                pagefileCfgText = "正在读取虚拟内存配置...";
+                pagefileActiveText = "正在查询活动页面文件...";
+
+                allStartups = starts;
+                RebuildStartupRows();
+
+                memoryRows.Clear();
+                for (int i = 0; i < procs.Count; i = i + 1) {
+                    ProcessMemoryItem p = procs[i];
+                    MemoryRowVm vm = new MemoryRowVm();
+                    vm.Name = p.name;
+                    vm.Friendly = p.friendlyName;
+                    vm.Instances = Convert.ToString(p.instanceCount) + " 进程";
+                    vm.InstanceCount = p.instanceCount;
+                    vm.MemoryText = DiskScanner.FormatBytes(p.memoryBytes);
+                    vm.MemoryBytes = p.memoryBytes;
+                    memoryRows.Add(vm);
+                }
+                if (memoryGrid != null) {
+                    memoryGrid.Bind(memoryRows);
+                    DataTable.EnsureInit(memoryGrid.State(), memoryGrid.descs, memoryGrid.source);
+                    DataTable.Recompute(memoryGrid.State(), memoryGrid.descs, memoryGrid.source);
+                    DataTable.InvalidateView(memoryGrid.State());
+                }
+                startupSummaryText = "共 " + Convert.ToString(allStartups.Count) + " 个启动项（当前显示 "
+                    + Convert.ToString(startupRows.Count) + " 项）";
+                memorySummaryText = "已合并统计 Top " + Convert.ToString(procs.Count) + " 应用进程组";
+                globalStatus = "启动项与内存采样已更新";
+                app.RequestRedraw();
+            });
+
+            PagefileReport pf = SystemAudit.CheckPagefile();
+            app.Post(() => {
+                pagefileCfgText = (pf.autoManaged ? "系统自动管理 · " : "手动配置 · ") + pf.configuredText;
+                pagefileActiveText = pf.activeText + (pf.issues.Count > 0 ? (" | 警告：" + pf.issues[0]) : " | 状态正常");
+                globalStatus = "启动与内存体检完成";
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void RebuildStartupRows() {
+        startupRows.Clear();
+        for (int i = 0; i < allStartups.Count; i = i + 1) {
+            StartupAuditItem s = allStartups[i];
+            if (onlyManageableStartups && !s.canToggle) { continue; }
+            if (onlySuggestDisable && s.adviceLevel != "disable") { continue; }
+            StartupRowVm vm = new StartupRowVm();
+            vm.Id = s.id;
+            string stLabel = s.enabled ? "已启用" : "已暂停";
+            string shortName = s.name;
+            if (shortName.Length > 28) { shortName = shortName.Substring(0, 25) + "..."; }
+            vm.Name = shortName + " [" + s.impact + "]";
+            vm.Command = s.command;
+            vm.SourceText = s.impact;
+            vm.AdviceBadge = s.adviceBadge;
+            vm.TagClass = DiskButler.StartupTagClass(s.adviceLevel, s.adviceBadge);
+            vm.AdviceReason = s.adviceReason;
+            vm.Enabled = s.enabled;
+            vm.CanToggle = s.canToggle;
+            vm.CanDelete = s.canDelete;
+            vm.StateText = stLabel;
+            vm.ToggleBtnText = s.canToggle ? (s.enabled ? "暂停" : "启用") : "只读";
+            startupRows.Add(vm);
+        }
+        if (startupGrid != null) {
+            startupGrid.Bind(startupRows);
+            DataTable.EnsureInit(startupGrid.State(), startupGrid.descs, startupGrid.source);
+            DataTable.Recompute(startupGrid.State(), startupGrid.descs, startupGrid.source);
+            DataTable.InvalidateView(startupGrid.State());
+        }
+    }
+
+    void OnFilterStartupSuggest() {
+        onlySuggestDisable = !onlySuggestDisable;
+        SetBtnClass("AuditFilterSuggestBtn", onlySuggestDisable);
+        SetVisible("StartupConfirmBar", false);
+        RebuildStartupRows();
+        startupSummaryText = "共 " + Convert.ToString(allStartups.Count) + " 个启动项（当前显示 "
+            + Convert.ToString(startupRows.Count) + " 项）";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnToggleStartupFilter() {
+        onlyManageableStartups = !onlyManageableStartups;
+        startupFilterBtnText = onlyManageableStartups ? "当前：仅可管理项" : "当前：全部启动项";
+        SetVisible("StartupConfirmBar", false);
+        RebuildStartupRows();
+        startupSummaryText = "共 " + Convert.ToString(allStartups.Count) + " 个启动项（当前显示 "
+            + Convert.ToString(startupRows.Count) + " 项）";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnStartupCellClick() {
+        if (startupGrid == null || startupGrid.State() == null) { return; }
+        int row = startupGrid.State().HitRow();
+        int col = startupGrid.State().HitCol();
+        if (row < 0 || row >= startupRows.Count) { return; }
+        if (col == 4) { ToggleStartupAt(row); }
+        else if (col == 5) { RequestDeleteStartupAt(row); }
+    }
+
+    void ToggleStartupAt(int rowIdx) {
+        StartupRowVm row = startupRows[rowIdx];
+        if (!row.CanToggle) {
+            globalStatus = "该启动项当前为只读（系统/高权限项需管理员身份或任务计划程序调整）";
+            this.GetApp().RequestRedraw();
+            return;
+        }
+        bool nextState = !row.Enabled;
+        if (SystemAudit.SetStartupEnabled(row.Id, nextState)) {
+            for (int i = 0; i < allStartups.Count; i = i + 1) {
+                if (allStartups[i].id == row.Id) {
+                    allStartups[i].enabled = nextState;
+                    break;
+                }
+            }
+            RebuildStartupRows();
+            globalStatus = (nextState ? "已启用开机自启：" : "已暂停开机自启（可随时恢复）：") + row.Id;
+        } else {
+            globalStatus = "操作失败（系统全局/计划任务项需以管理员身份运行）";
+        }
+        this.GetApp().RequestRedraw();
+    }
+
+    void RequestDeleteStartupAt(int rowIdx) {
+        StartupRowVm row = startupRows[rowIdx];
+        if (!row.CanDelete) {
+            SetVisible("StartupConfirmBar", false);
+            globalStatus = row.AdviceBadge == "建议保留"
+                ? "已拦截：系统/安全/驱动类关键启动项已锁定，禁止删除！"
+                : "该项需管理员权限或属于只读项，请先以管理员身份运行。";
+            this.GetApp().RequestRedraw();
+            return;
+        }
+        pendingDeleteStartupId = row.Id;
+        pendingDeleteStartupName = row.Name;
+        pendingDeleteStartupAdvice = row.AdviceBadge == "建议保留" ? "keep" : "optional";
+        string shortDisplay = row.Name.Length > 26 ? row.Name.Substring(0, 26) : row.Name;
+        startupConfirmText = "删除确认：移除自启「" + shortDisplay + "」？（不卸载软件）";
+        SetVisible("StartupConfirmBar", true);
+        globalStatus = "请核对上方删除确认栏，确认仅移除开机自启入口";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnCancelDeleteStartup() {
+        pendingDeleteStartupId = "";
+        SetVisible("StartupConfirmBar", false);
+        globalStatus = "已取消删除启动项";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnConfirmDeleteStartup() {
+        SetVisible("StartupConfirmBar", false);
+        string id = pendingDeleteStartupId;
+        string adv = pendingDeleteStartupAdvice;
+        pendingDeleteStartupId = "";
+        if (id == "") { return; }
+        string msg = "";
+        bool ok = SystemAudit.DeleteStartupItem(id, adv, ref msg);
+        if (ok) {
+            List<StartupAuditItem> keep = new List<StartupAuditItem>();
+            for (int i = 0; i < allStartups.Count; i = i + 1) {
+                if (allStartups[i].id != id) { keep.Add(allStartups[i]); }
+            }
+            allStartups = keep;
+            RebuildStartupRows();
+            startupSummaryText = "共 " + Convert.ToString(allStartups.Count) + " 个启动项（当前显示 "
+                + Convert.ToString(startupRows.Count) + " 项）";
+        }
+        globalStatus = msg != "" ? msg : (ok ? "已删除启动项" : "删除失败");
+        this.GetApp().RequestRedraw();
+    }
+}

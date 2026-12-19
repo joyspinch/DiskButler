@@ -1,0 +1,442 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Desktop.Management;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Workplace;
+using Zan.Gui.Charts;
+using Zan.Gui.DataTable;
+using DiskButler.Models;
+using DiskButler.Platform;
+using DiskButler.Engine;
+
+partial class DiskButler {
+    // ==================== 页面 4：空间搬家（全程点选零手输） ====================
+
+    void PrepareMigrationMetadata() {
+        migrationPrepared = true;
+        List<MigrationRecord> ledger = MigrationEngine.LoadAndCheckLedger();
+        cachedCandidates = MigrationEngine.DiscoverCandidatesMetadata();
+
+        ledgerRows.Clear();
+        for (int i = 0; i < ledger.Count; i = i + 1) {
+            MigrationRecord r = ledger[i];
+            LedgerRowVm lvm = new LedgerRowVm();
+            lvm.Id = r.id;
+            lvm.Name = r.name != "" ? r.name : r.id;
+            lvm.RouteText = r.sourcePath + " -> " + r.targetPath;
+            lvm.StrategyText = r.strategy;
+            if (r.health == "healthy") { lvm.HealthText = "健康"; }
+            else if (r.health == "broken_target") { lvm.HealthText = "目标丢失"; }
+            else { lvm.HealthText = "链接异常"; }
+            lvm.TagClass = DiskButler.LedgerTagClass(r.health);
+            ledgerRows.Add(lvm);
+        }
+        SyncLedgerEmptyState();
+
+        candidateRows.Clear();
+        for (int i = 0; i < cachedCandidates.Count; i = i + 1) {
+            MigrationCandidate c = cachedCandidates[i];
+            CandidateRowVm vm = new CandidateRowVm();
+            vm.Id = c.id;
+            vm.Name = c.name;
+            vm.SourcePath = c.sourcePath;
+            vm.Strategy = c.strategy;
+            vm.EnvKey = c.envKey;
+            vm.ProcessHint = c.processHint;
+            vm.Note = c.note;
+            if (c.strategy == "known_folder") { vm.StrategyLabel = "系统设置"; }
+            else if (c.strategy == "env_var") { vm.StrategyLabel = "环境变量"; }
+            else { vm.StrategyLabel = "保留链接"; }
+            vm.TagClass = DiskButler.CandidateTagClass(c.strategy);
+            vm.SizeText = c.alreadyMigrated ? "已迁移" : "点击统计";
+            vm.SizeBytes = c.sizeBytes;
+            vm.StatusText = c.alreadyMigrated ? "已迁移" : "可搬家";
+            candidateRows.Add(vm);
+        }
+        if (candidatesGrid != null) {
+            candidatesGrid.Bind(candidateRows);
+            DataTable.EnsureInit(candidatesGrid.State(), candidatesGrid.descs, candidatesGrid.source);
+            DataTable.Recompute(candidatesGrid.State(), candidatesGrid.descs, candidatesGrid.source);
+            DataTable.InvalidateView(candidatesGrid.State());
+        }
+        if (ledgerGrid != null) {
+            ledgerGrid.Bind(ledgerRows);
+            DataTable.EnsureInit(ledgerGrid.State(), ledgerGrid.descs, ledgerGrid.source);
+            DataTable.Recompute(ledgerGrid.State(), ledgerGrid.descs, ledgerGrid.source);
+            DataTable.InvalidateView(ledgerGrid.State());
+        }
+        migStatusText = "请提前保存并退出相关软件。将先复制、核对内容，再切换路径。";
+    }
+
+    void OnMeasureMigrationSizes() {
+        if (migMeasuring || writeBusy) { return; }
+        if (!migrationPrepared) { PrepareMigrationMetadata(); }
+        migMeasuring = true;
+        migMeasureCts = new CancellationTokenSource();
+        CancellationToken tok = migMeasureCts.Token;
+        migStatusText = "正在统计文件夹大小...";
+        globalStatus = "正在并行统计可搬家目录体积...";
+        for (int i = 0; i < candidateRows.Count; i = i + 1) {
+            CandidateRowVm vm = candidateRows[i];
+            if (vm.SizeText == "点击统计") { vm.SizeText = "统计中..."; }
+        }
+        if (candidatesGrid != null) { DataTable.InvalidateView(candidatesGrid.State()); }
+        App app = this.GetApp();
+        app.RequestRedraw();
+
+        List<MigrationCandidate> cands = cachedCandidates;
+        Thread.Start(() => {
+            long t0 = DateTime.GetCurrentUnixMilliseconds();
+            MigrationEngine.MeasureCandidatesParallel(cands, tok, (int idx, long sz) => {
+                string txt = DiskScanner.FormatBytes(sz);
+                app.Post(() => {
+                    if (idx >= 0 && idx < candidateRows.Count) {
+                        CandidateRowVm vm = candidateRows[idx];
+                        vm.SizeText = txt;
+                        vm.SizeBytes = sz;
+                        if (candidatesGrid != null) {
+                            DataTable.InvalidateData(candidatesGrid.State());
+                        }
+                        app.RequestRedraw();
+                    }
+                });
+            });
+            long elapsed = DateTime.GetCurrentUnixMilliseconds() - t0;
+            app.Post(() => {
+                migMeasuring = false;
+                if (tok.IsCancellationRequested) {
+                    migStatusText = "体积统计已手动停止";
+                } else {
+                    long sec10 = elapsed / 100L;
+                    migStatusText = "推荐目录统计完成（耗时 " + Convert.ToString(sec10 / 10L) + "." + Convert.ToString(sec10 % 10L) + " 秒）";
+                }
+                globalStatus = migStatusText;
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void OnStopMeasureMigration() {
+        if (migMeasureCts != null) {
+            migMeasureCts.Cancel();
+            globalStatus = "正在停止体积统计...";
+            this.GetApp().RequestRedraw();
+        }
+    }
+
+    void ApplyMigrationSelection(string id, string name, string srcPath, string strat, string envKey, string procHint, string strategyDesc) {
+        if (migBusy) { return; }
+        migTargetId = id;
+        migTargetName = name;
+        migSrcPath = srcPath;
+        migStrategy = strat;
+        migEnvKey = envKey;
+        migProcessHint = procHint != null ? procHint : "";
+        migSrcDisplay = srcPath;
+        SetVisible("MigProcessAlertBar", false);
+        migBlockingPids.Clear();
+        migBlockingNames.Clear();
+        migCanAutoClose = false;
+
+        SetMigrationDestination();
+        migStrategyDisplay = strat == "junction" ? "原位置会留下链接，请保持目标磁盘连接" :
+            (strat == "env_var" ? "更新 " + envKey + "，搬家后请重启相关软件" : "更新系统文件夹位置，新文件会保存到目标目录");
+    }
+
+    void SetMigrationDestination() {
+        ResetMigrationReview();
+        migDstPath = "";
+        if (selectedTargetDrive != "" && migSrcPath != "") {
+            string parent = PlatformPaths.Combine(selectedTargetDrive, "DiskButler_Moved");
+            migDstPath = PlatformPaths.Combine(parent, Path.GetFileName(migSrcPath));
+        }
+        migDstDisplay = migDstPath != "" ? migDstPath : "请在另一块固定磁盘上选择存放位置";
+    }
+
+    void OnPickMigSrcFolder() {
+        if (!migBusy) { OpenZanFolderPicker(3, migSrcPath != "" ? migSrcPath : PlatformPaths.HomeDir(), "选择要搬走的文件夹"); }
+    }
+
+    void OnPickMigDstFolder() {
+        if (migBusy) { return; }
+        if (migSrcPath == "") { migStatusText = "先选择原文件夹，再选存放位置"; this.GetApp().RequestRedraw(); return; }
+        OpenZanFolderPicker(4, selectedTargetDrive != "" ? selectedTargetDrive : PlatformPaths.DefaultScanRoot(), "选择存放位置，会自动添加原文件夹名称");
+    }
+
+    void OnSelectTargetDrive(Control sender, object item) {
+        if (migBusy || item == null || !(item is TargetDriveVm)) { return; }
+        selectedTargetDrive = ((TargetDriveVm)item).DriveRoot;
+        SetMigrationDestination();
+        if (migSrcPath != "") { OnMigPreflight(); }
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnCandidateCellClick() {
+        if (candidatesGrid == null || candidatesGrid.State() == null) { return; }
+        int row = candidatesGrid.State().HitRow();
+        int col = candidatesGrid.State().HitCol();
+        if (col == 4) { PickCandidateAt(row); }
+    }
+
+    void OnCandidateRowDoubleClick() {
+        if (candidatesGrid == null || candidatesGrid.State() == null) { return; }
+        PickCandidateAt(candidatesGrid.State().HitRow());
+    }
+
+    void PickCandidateAt(int row) {
+        if (row < 0 || row >= candidateRows.Count) { return; }
+        CandidateRowVm c = candidateRows[row];
+        string desc = c.StrategyLabel + (c.EnvKey != "" ? (" (" + c.EnvKey + ")") : "") + " · " + c.Note;
+        ApplyMigrationSelection(c.Id, c.Name, c.SourcePath, c.Strategy, c.EnvKey, c.ProcessHint, desc);
+        this.GetApp().RequestRedraw();
+        OnMigPreflight();
+    }
+
+    void ShowMigProcessAlert(MigrationPlan p) {
+        migBlockingPids.Clear();
+        migBlockingNames.Clear();
+        for (int i = 0; i < p.runningProcessPids.Count; i = i + 1) {
+            migBlockingPids.Add(p.runningProcessPids[i]);
+        }
+        for (int i = 0; i < p.runningProcesses.Count; i = i + 1) {
+            migBlockingNames.Add(p.runningProcesses[i]);
+        }
+        migCanAutoClose = p.canAutoClose && PlatformPaths.IsWindowsHost();
+        string names = "";
+        int cap = p.runningProcesses.Count < 4 ? p.runningProcesses.Count : 4;
+        for (int i = 0; i < cap; i = i + 1) {
+            if (i > 0) { names = names + "、"; }
+            names = names + p.runningProcesses[i];
+        }
+        if (p.runningProcesses.Count > cap) {
+            names = names + " 等 " + Convert.ToString(p.runningProcesses.Count) + " 个程序";
+        }
+        if (migCanAutoClose) {
+            migProcAlertText = "检测到占用程序正在运行：" + names + "（共 " + Convert.ToString(migBlockingPids.Count)
+                + " 个进程）。请先保存未保存的内容，再点「请求退出并检查」（先温和通知退出，不会强制关闭）。";
+        } else {
+            migProcAlertText = "以下程序可能正在使用文件：" + names + "。为防止系统异常已禁止自动强关，请先手动关闭对应窗口后点「重新检测」。";
+        }
+        SetVisible("MigCloseAndRunBtn", migCanAutoClose);
+        SetVisible("MigCloseOnlyBtn", migCanAutoClose);
+        SetVisible("MigProcessAlertBar", true);
+    }
+
+    void OnMigDismissProcAlert() {
+        SetVisible("MigProcessAlertBar", false);
+        this.GetApp().RequestRedraw();
+    }
+
+    void ResetMigrationReview() {
+        checkVersion = checkVersion + 1;
+        reviewedSrc = "";
+        reviewedDst = "";
+        pendingRollback = "";
+        SetVisible("MigConfirmBar", false);
+    }
+
+    void OnMigPreflight() { CheckMigration(false); }
+    void OnMigExecute() { CheckMigration(true); }
+    void CheckMigration(bool review) {
+        if (writeBusy || migBusy) { return; }
+        ResetMigrationReview();
+        int version = checkVersion;
+        if (migSrcPath == "" || migDstPath == "") {
+            migStatusText = "请先选好原文件夹和另一块固定磁盘上的存放位置";
+            globalStatus = migStatusText;
+            this.GetApp().RequestRedraw();
+            return;
+        }
+        SetVisible("MigProcessAlertBar", false);
+        string src = migSrcPath;
+        string dst = migDstPath;
+        string strat = migStrategy;
+        string hint = migProcessHint;
+        migStatusText = "正在安全预检（空间、稀疏文件、云占位符、关联程序运行状态）...";
+        App app = this.GetApp();
+        app.RequestRedraw();
+        Thread.Start(() => {
+            MigrationPlan p = MigrationEngine.Preflight(src, dst, strat, hint);
+            app.Post(() => {
+                if (version != checkVersion || src != migSrcPath || dst != migDstPath || writeBusy) { return; }
+                if (p.ok) {
+                    SetVisible("MigProcessAlertBar", false);
+                    if (review) {
+                        migrationAcceptText = "确认搬家";
+                        reviewedSrc = src;
+                        reviewedDst = dst;
+                        migConfirmText = "搬走 " + Convert.ToString(p.fileCount) + " 个文件（" + DiskScanner.FormatBytes(p.sourceBytes) + "）。"
+                            + src + " → " + dst + "。核对内容后移除原件。请先保存并关闭相关程序。";
+                        SetVisible("MigConfirmBar", true);
+                    }
+                    string warn = p.sparseFileCount > 0 ? (" [含 " + Convert.ToString(p.sparseFileCount) + " 个稀疏文件]") : "";
+                    migStatusText = "预检通过（无程序占用）：" + DiskScanner.FormatBytes(p.sourceBytes)
+                        + "（" + Convert.ToString(p.fileCount) + " 个文件）目标可用 "
+                        + DiskScanner.FormatBytes(p.targetFreeBytes) + warn;
+                } else {
+                    migStatusText = "预检拦截：" + p.reason;
+                    if (p.runningProcesses.Count > 0) {
+                        ShowMigProcessAlert(p);
+                    }
+                }
+                globalStatus = migStatusText;
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void OnMigCloseOnly() {
+        CloseBlockingAndMaybeRun(false);
+    }
+
+    void OnMigCloseAndRun() {
+        CloseBlockingAndMaybeRun(true);
+    }
+
+    void CloseBlockingAndMaybeRun(bool runAfterClose) {
+        if (migBusy) { return; }
+        if (migBlockingPids.Count == 0) {
+            OnMigPreflight();
+            return;
+        }
+        List<int> pidsCopy = new List<int>();
+        for (int i = 0; i < migBlockingPids.Count; i = i + 1) {
+            pidsCopy.Add(migBlockingPids[i]);
+        }
+        ResetMigrationReview();
+        int version = checkVersion;
+        string src = migSrcPath;
+        string dst = migDstPath;
+        string strat = migStrategy;
+        string hint = migProcessHint;
+        migStatusText = "正在温和通知占用程序保存并退出...";
+        globalStatus = migStatusText;
+        App app = this.GetApp();
+        app.RequestRedraw();
+
+        Thread.Start(() => {
+            ProcessCloseReport crep = MigrationEngine.CloseBlockingProcesses(pidsCopy, 2000);
+            MigrationPlan recheck = MigrationEngine.Preflight(src, dst, strat, hint);
+            app.Post(() => {
+                if (version != checkVersion) { return; }
+                if (recheck.ok) {
+                    SetVisible("MigProcessAlertBar", false);
+                    migStatusText = crep.message + "，复检已无占用！";
+                    globalStatus = migStatusText;
+                    app.RequestRedraw();
+                    if (runAfterClose) {
+                        CheckMigration(true);
+                    }
+                } else {
+                    migStatusText = crep.message + "；复检仍受阻：" + recheck.reason;
+                    globalStatus = migStatusText;
+                    if (recheck.runningProcesses.Count > 0) {
+                        ShowMigProcessAlert(recheck);
+                    }
+                    app.RequestRedraw();
+                }
+            });
+        });
+    }
+
+    void OnReviewAccept() {
+        if (writeBusy || migBusy) { return; }
+        string record = pendingRollback;
+        bool ok = reviewedSrc != "" && reviewedSrc == migSrcPath && reviewedDst == migDstPath;
+        ResetMigrationReview();
+        if (record != "") { StartRollback(record); }
+        else if (ok) { StartMigrationTransfer(); }
+    }
+
+    void StartMigrationTransfer() {
+        if (migBusy) { return; }
+        writeBusy = true;
+        migBusy = true;
+        SetVisible("MigCancelBtn", true);
+        migCts = new CancellationTokenSource();
+        CancellationToken tok = migCts.Token;
+        string id = migTargetId;
+        string name = migTargetName;
+        string src = migSrcPath;
+        string dst = migDstPath;
+        string strat = migStrategy;
+        string envk = migEnvKey;
+        string hint = migProcessHint;
+        migProgressPct = 0;
+        migStatusText = "开始安全搬家（先全量复制校验再切换）...";
+        App app = this.GetApp();
+        app.RequestRedraw();
+
+        Thread.Start(() => {
+            MigrationReport rep = MigrationEngine.ExecuteMigrationWithHint(
+                id, name, src, dst, strat, envk, hint, tok, (int pct, string msg) => {
+                    app.Post(() => {
+                        migProgressPct = pct;
+                        migStatusText = msg;
+                        app.RequestRedraw();
+                    });
+                });
+            app.Post(() => {
+                migBusy = false;
+                writeBusy = false;
+                SetVisible("MigCancelBtn", false);
+                migCts = null;
+                migProgressPct = rep.ok ? 100 : 0;
+                RefreshDriveCards();
+                PrepareMigrationMetadata();
+                migStatusText = rep.message;
+                globalStatus = rep.message;
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void OnMigCancel() {
+        if (migCts != null) {
+            migCts.Cancel();
+            migStatusText = "正在安全暂停（已拷贝文件将保留用于下次断点续传）...";
+            this.GetApp().RequestRedraw();
+        }
+    }
+
+    void OnLedgerCellClick() {
+        if (ledgerGrid == null || ledgerGrid.State() == null) { return; }
+        int row = ledgerGrid.State().HitRow();
+        int col = ledgerGrid.State().HitCol();
+        if (col != 3 || row < 0 || row >= ledgerRows.Count) { return; }
+        LedgerRowVm lrow = ledgerRows[row];
+        if (writeBusy || migBusy) { return; }
+        ResetMigrationReview();
+        migrationAcceptText = "确认迁回";
+        pendingRollback = lrow.Id;
+        migConfirmText = "确认迁回「" + lrow.Name + "」？将从新位置复制回原目录，核对后移除搬家副本。请先退出相关软件。" + lrow.RouteText;
+        SetVisible("MigConfirmBar", true);
+        this.GetApp().RequestRedraw();
+    }
+
+    void StartRollback(string recId) {
+        writeBusy = true;
+        migBusy = true;
+        migStatusText = "正在复制回原位置并校验…";
+        App app = this.GetApp();
+        app.RequestRedraw();
+        Thread.Start(() => {
+            MigrationReport rep = MigrationEngine.RollbackMigration(recId);
+            app.Post(() => {
+                migBusy = false;
+                writeBusy = false;
+                RefreshDriveCards();
+                PrepareMigrationMetadata();
+                migStatusText = rep.message;
+                globalStatus = rep.message;
+                app.RequestRedraw();
+            });
+        });
+    }
+
+}

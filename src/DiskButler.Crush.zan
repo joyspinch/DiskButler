@@ -1,0 +1,203 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Desktop.Management;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Workplace;
+using Zan.Gui.Charts;
+using Zan.Gui.DataTable;
+using DiskButler.Models;
+using DiskButler.Platform;
+using DiskButler.Engine;
+
+partial class DiskButler {
+    void ShowMoreTools(bool open) {
+        moreOpen = open;
+        moreToolsText = open ? "收起工具  −" : "更多工具  +";
+        SetVisible("MoreTools", open);
+        this.GetApp().RequestRedraw();
+    }
+
+    void SyncCrushControls() {
+        motionLabel = crushMotion ? "动效已开" : "动效已关";
+        soundLabel = crushSound ? "音效已开" : "音效已关";
+        SetVisible("SoundBtn", PlatformPaths.IsWindowsHost());
+        SetVisible("OptimizeBtn", !crushBusy);
+        bool review = planScanning || cachePlan != null;
+        SetVisible("ScanReview", review);
+        SetVisible("Arena", !review);
+        SetVisible("HomeOptions", !review && !crushBusy);
+        SetVisible("HomeTasks", !review && !crushBusy);
+        SetVisible("SmashProgress", crushBusy && !crushDemo);
+        SetVisible("PracticeBtn", !review && !crushBusy && crushMotion);
+        SetVisible("CancelOptimizeBtn", crushBusy);
+        this.GetApp().RequestRedraw();
+    }
+
+    void ToggleCrushOption(bool sound) {
+        if (sound) { crushSound = !crushSound; } else { crushMotion = !crushMotion; }
+        SaveUiPrefs();
+        SyncCrushControls();
+    }
+
+    #if WINDOWS
+    [DllImport("winmm", EntryPoint = "PlaySoundW")]
+    private static extern int PlayCrushSound(byte[] wav, nint module, int flags);
+    #endif
+
+    void ShowCrushFrame(int frame) {
+        Control scene = this.Ctl("CrushScene");
+        if (scene != null) { scene.SetProp("src", "assets/crush/" + Convert.ToString(frame) + ".png"); }
+    }
+
+    // 每帧独立捕获序号。只在主线程更新插画，切页或停止后忽略队列中的旧帧。
+    void PostCrushFrame(App app, CancellationToken token, int frame) {
+        app.Post(() => {
+            if (token.IsCancellationRequested || !crushBusy || activeTab != 7) { return; }
+            if (frame == 6) {
+                if (!crushDemo) { crushKicker = "垃圾粉碎机   /   处理中"; }
+                crushTitle = crushDemo ? "准备出拳" : "正在清理旧缓存";
+                crushNote = crushDemo ? "只演示动画，不会删除任何文件。" : "保留最近七天内修改过的缓存。";
+            }
+            if (frame == 9) {
+                crushTitle = crushDemo ? "命中！" : "旧缓存已粉碎！";
+                #if WINDOWS
+                if (crushSound) {
+                    Thread.Start(() => {
+                        try {
+                            byte[] wav = File.ReadAllBytes("assets/crush/hit.wav");
+                            if (wav != null && wav.Length > 44) { DiskButler.PlayCrushSound(wav, (nint)0, 6); }
+                        } catch (Exception) { }
+                    });
+                }
+                #endif
+            }
+            if (crushMotion) { ShowCrushFrame(frame); }
+            app.RequestRedraw();
+        });
+    }
+
+    void StopCrush() {
+        if (planScanning && crushStop != null) {
+            crushStop.Cancel();
+            planSummary = "正在取消扫描…";
+            this.GetApp().RequestRedraw();
+            return;
+        }
+        if (!crushBusy || crushStop == null) { return; }
+        crushStop.Cancel();
+        crushTitle = "正在停止";
+        globalStatus = "正在停止，已处理的文件会计入结果。";
+        this.GetApp().RequestRedraw();
+    }
+
+    void StartCrush(bool demo) {
+        if (crushBusy || planScanning || activeTab != 7) { return; }
+        if (demo && cachePlan != null) { return; }
+        if (!demo && (cachePlan == null || smashCount <= 0)) { return; }
+        if (writeBusy || advisorBusy || cleanBusy || migBusy) {
+            globalStatus = "请等当前任务完成后再优化。";
+            this.GetApp().RequestRedraw(); return;
+        }
+        CachePlan approved = cachePlan;
+        cachePlan = null;
+        smashPercent = 0;
+        crushDemo = demo;
+        crushStopLabel = demo ? "停止试玩" : "停止优化";
+        crushBusy = true;
+        if (!demo) { writeBusy = true; ResetCleanupReview(); pendingAdvisorCleanIds.Clear(); }
+        crushStop = new CancellationTokenSource();
+        CancellationToken token = crushStop.Token;
+        crushKicker = demo ? "试玩模式   /   不处理文件" : "垃圾粉碎机   /   蓄力中";
+        crushTitle = demo ? "准备出拳" : "正在蓄力";
+        crushNote = demo ? "只演示动画，不会删除任何文件。" : "现在停止，文件会全部保留。";
+        crushLimit = demo ? "可在右上角开关动效。" : "清理开始后，已删除的缓存无法恢复。";
+        globalStatus = demo ? "正在演示粉碎特效，不修改文件。" : "优化准备中，可随时停止。";
+        ShowCrushFrame(0);
+        SyncCrushControls();
+        App app = this.GetApp();
+        bool animate = crushMotion;
+        if (!Thread.Start(() => {
+            // 预留停止时间。演示完全绕过文件引擎，真实命中只在系统确认删除后播放。
+            for (int i = 1; i <= 6 && !token.IsCancellationRequested; i = i + 1) {
+                Thread.Sleep(demo ? 70 : 260);
+                if (animate || i == 6) { PostCrushFrame(app, token, i); }
+            }
+            CleanupReport result = new CleanupReport();
+            if (!demo && !token.IsCancellationRequested) {
+                result = approved.Apply(token, (CacheProgress p) => {
+                    app.Post(() => {
+                        if (crushBusy && !token.IsCancellationRequested && smashCount > 0) {
+                            smashPercent = (int)((long)p.files * 100L / (long)smashCount);
+                            crushNote = CachePlan.SourceName(p.source) + "   ·   已处理 " + Convert.ToString(p.files) + " / " + Convert.ToString(smashCount) + " 个文件";
+                            app.RequestRedraw();
+                        }
+                    });
+                });
+                if (!token.IsCancellationRequested) {
+                    app.Post(() => { smashPercent = 100; app.RequestRedraw(); });
+                }
+            }
+            if (demo || result.deletedFiles > 0) {
+                for (int k = 7; k <= 21 && !token.IsCancellationRequested; k = k + 1) {
+                    if (animate || k == 9) { PostCrushFrame(app, token, k); }
+                    if (animate) { Thread.Sleep(k == 9 ? 104 : (k < 12 ? 35 : 49)); }
+                }
+            }
+            app.Post(() => { FinishCrush(result, token.IsCancellationRequested); });
+        })) {
+            crushBusy = false;
+            if (!demo) { writeBusy = false; cachePlan = approved; }
+            globalStatus = "无法开始处理，文件未删除。请重试。";
+            SyncCrushControls();
+        }
+    }
+
+    void FinishCrush(CleanupReport result, bool stopped) {
+        crushBusy = false;
+        if (!crushDemo) { writeBusy = false; }
+        bool partialResult = result.skippedFiles > 0 || result.errors.Count > 0;
+        bool hit = result.deletedFiles > 0;
+        crushKicker = "垃圾粉碎机   /   旧缓存扫描";
+        crushButton = "一键扫描";
+        crushLimit = "扫描不会删除文件，查完由你选择。";
+        if (crushDemo) {
+            crushTitle = stopped ? "试玩已停止" : "试玩完成";
+            crushNote = "演示没有修改任何文件。";
+        } else if (hit) {
+            crushKicker = stopped ? "已停止   /   已完成部分" : (partialResult ? "部分清理完成" : "优化完成");
+            crushTitle = "清理了 " + DiskScanner.FormatBytes(result.freedBytes);
+            crushNote = "已粉碎" + Convert.ToString(result.deletedFiles) + "个旧缓存文件。"
+                + (partialResult ? "已跳过 " + Convert.ToString(result.skippedFiles) + " 个。" : "个人文件已保留。");
+            advisorScanned = false;
+            cleanupPrepared = false;
+            if (activeTab == 2) { PrepareCleanupMetadata(); }
+            PrepareAdvisorInitial();
+            advMigrateSizeText = "待体检";
+            advMigrateCountText = "文件夹与应用资料";
+            advKeepSizeText = "已保护";
+            advKeepCountText = "防误删保护";
+            advCleanSizeText = "待体检";
+            advCleanCountText = "缓存与临时文件";
+            advisorSubtitle = "缓存已变化，请重新体检查看最新占用。";
+            UpdateAdvisorDriveHealth();
+        } else if (stopped) {
+            crushTitle = "已停止优化";
+            crushNote = "没有删除任何文件。";
+        } else if (partialResult) {
+            crushTitle = "有缓存暂时无法处理";
+            crushNote = "未删除文件。请关闭浏览器后重试。";
+        } else {
+            crushTitle = "没有需要清理的缓存";
+            crushNote = "还想腾空间？试试下方的大文件整理。";
+        }
+        globalStatus = crushTitle + " · " + crushNote;
+        ShowCrushFrame(!stopped && (crushDemo || hit || !partialResult) ? 22 : 0);
+        SyncCrushControls();
+    }
+
+}

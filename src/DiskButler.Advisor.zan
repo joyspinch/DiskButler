@@ -1,0 +1,355 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Desktop.Management;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Workplace;
+using Zan.Gui.Charts;
+using Zan.Gui.DataTable;
+using DiskButler.Models;
+using DiskButler.Platform;
+using DiskButler.Engine;
+
+partial class DiskButler {
+    // ==================== 页面 0：智能向导（一键分清可清/建议转移/勿删） ====================
+
+    string TargetDriveShortTag() {
+        string drv = selectedTargetDrive;
+        return drv == "" ? PlatformPaths.OtherVolumeLabel() : PlatformPaths.VolumeName(drv);
+    }
+
+    void UpdateAdvisorDriveHealth() {
+        DiskUsage u = PlatformFs.VolumeUsage(PlatformPaths.DefaultScanRoot());
+        if (u.totalBytes > 0L) {
+            long used = u.totalBytes > u.freeBytes ? u.totalBytes - u.freeBytes : 0L;
+            long pct = used * 100L / u.totalBytes;
+            advisorDriveHealthText = "系统盘剩余 " + DiskScanner.FormatBytes(u.availBytes)
+                + "（已用 " + Convert.ToString(pct) + "%）";
+        } else {
+            advisorDriveHealthText = "系统盘状态就绪";
+        }
+    }
+
+    void PrepareAdvisorInitial() {
+        UpdateAdvisorDriveHealth();
+        allAdvisorRows = DiskAdvisor.BuildInitialPreview(TargetDriveShortTag());
+        RebuildAdvisorRows();
+        globalStatus = "扫描只查看占用情况，确认后才会修改文件";
+    }
+
+    void RebuildAdvisorRows() {
+        advisorRows.Clear();
+        for (int i = 0; i < allAdvisorRows.Count; i = i + 1) {
+            AdvisorRowVm r = allAdvisorRows[i];
+            if (advisorFilter != "all" && r.ActionKind != advisorFilter) { continue; }
+            advisorRows.Add(r);
+        }
+        if (advisorGrid != null) {
+            advisorGrid.Bind(advisorRows);
+            DataTable.EnsureInit(advisorGrid.State(), advisorGrid.descs, advisorGrid.source);
+            DataTable.Recompute(advisorGrid.State(), advisorGrid.descs, advisorGrid.source);
+            DataTable.InvalidateView(advisorGrid.State());
+        }
+    }
+
+    void SetAdvisorFilter(string filter) {
+        pendingAdvisorCleanIds.Clear();
+        advisorFilter = filter;
+        SetVisible("AdvisorConfirmBar", false);
+        SetBtnClass("AdvFilterAllBtn", filter == "all");
+        SetBtnClass("AdvFilterCleanBtn", filter == "clean");
+        SetBtnClass("AdvFilterMigrateBtn", filter == "migrate");
+        SetBtnClass("AdvFilterKeepBtn", filter == "keep");
+        RebuildAdvisorRows();
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnRunAdvisorScan() {
+        if (advisorBusy || cleanBusy || writeBusy) { return; }
+        ResetCleanupReview();
+        pendingAdvisorCleanIds.Clear();
+        SetVisible("AdvisorConfirmBar", false);
+        advisorBusy = true;
+        advisorCts = new CancellationTokenSource();
+        CancellationToken tok = advisorCts.Token;
+        string drvTag = TargetDriveShortTag();
+        advCleanSizeText = "扫描中...";
+        advMigrateSizeText = "测算中...";
+        advisorSubtitle = "正在并行检查临时垃圾、系统缓存与可转移的大目录，请稍候...";
+        globalStatus = "正在执行 系统盘一键综合体检...";
+        App app = this.GetApp();
+        app.RequestRedraw();
+
+        Thread.Start(() => {
+            long t0 = DateTime.GetCurrentUnixMilliseconds();
+            AdvisorReport rep = DiskAdvisor.RunFullCheckup(drvTag, tok, (string phase) => {
+                app.Post(() => {
+                    advisorSubtitle = phase;
+                    globalStatus = phase;
+                    app.RequestRedraw();
+                });
+            });
+            long elapsed = DateTime.GetCurrentUnixMilliseconds() - t0;
+            app.Post(() => {
+                advisorBusy = false;
+                if (tok.IsCancellationRequested) {
+                    advisorSubtitle = "体检已停止，可随时再次点击「一键体检」";
+                    globalStatus = "已停止综合体检";
+                    app.RequestRedraw();
+                    return;
+                }
+                advisorScanned = true;
+                UpdateAdvisorDriveHealth();
+                allAdvisorRows = rep.items;
+                RebuildAdvisorRows();
+
+                long totalClean = rep.cleanSafeBytes;
+                int totalCleanCnt = rep.cleanSafeCount;
+                advCleanSizeText = DiskScanner.FormatBytes(totalClean);
+                advCleanCountText = Convert.ToString(totalCleanCnt) + " 项旧缓存";
+                advMigrateSizeText = DiskScanner.FormatBytes(rep.migrateBytes);
+                advMigrateCountText = Convert.ToString(rep.migrateCount) + " 个大目录可搬家";
+                advKeepSizeText = rep.keepBytes > 0L ? DiskScanner.FormatBytes(rep.keepBytes) : "已锁定";
+                advKeepCountText = Convert.ToString(rep.keepCount) + " 项核心区禁止误删";
+
+                // 同步回填「垃圾清理」和「空间搬家」缓存，切过去免重扫
+                SyncCleanupRowsFromItems(rep.cleanupItems);
+                SyncMigrationRowsFromCandidates(rep.migrationCandidates);
+
+                long sec10 = elapsed / 100L;
+                advisorSubtitle = "体检完成（耗时 " + Convert.ToString(sec10 / 10L) + "." + Convert.ToString(sec10 % 10L)
+                    + " 秒）：发现 " + DiskScanner.FormatBytes(totalClean) + " 可清理 + "
+                    + DiskScanner.FormatBytes(rep.migrateBytes) + " 建议转移到 " + drvTag;
+                globalStatus = advisorSubtitle;
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void OnCancelAdvisor() {
+        if (advisorCts != null) {
+            advisorCts.Cancel();
+            globalStatus = "正在停止一键体检...";
+            this.GetApp().RequestRedraw();
+        }
+    }
+
+    void SyncCleanupRowsFromItems(List<CleanupItem> items) {
+        if (items == null || items.Count == 0) { return; }
+        cleanupPrepared = true;
+        cleanupRows.Clear();
+        cleanupScannedTotal = 0L;
+        for (int i = 0; i < items.Count; i = i + 1) {
+            CleanupItem it = items[i];
+            cleanupScannedTotal = cleanupScannedTotal + it.size;
+            CleanupRowVm vm = new CleanupRowVm();
+            vm.Id = it.id;
+            vm.Name = it.name;
+            vm.Group = it.group;
+            vm.PathDisplay = it.id == "recycle-bin" ? PlatformPaths.TrashName() : (it.targetPath != "" ? it.targetPath : (it.paths.Count > 0 ? it.paths[0] : "未找到对应目录"));
+            vm.SizeText = DiskScanner.FormatBytes(it.size);
+            vm.SizeBytes = it.size;
+            vm.FileCount = it.fileCount;
+            vm.RuleNote = (it.minAgeDays > 0 ? "保留最近 " + Convert.ToString(it.minAgeDays) + " 天的文件。" : "") + it.description;
+            vm.NeedAdmin = it.needAdmin && !Privileges.IsAdmin();
+            vm.SafetyText = vm.NeedAdmin ? "需管理员权限" : (it.moveToRecycleBin ? "移入回收站" : KnowledgeBase.SafetyLabel(it.safety));
+            vm.TagClass = DiskButler.CleanupTagClass(vm.SafetyText);
+            vm.Selected = it.checkedItem;
+            cleanupRows.Add(vm);
+        }
+        if (cleanupGrid != null) {
+            cleanupGrid.ClearSelection();
+            SyncCleanupGridBind(true);
+            for (int i = 0; i < cleanupRows.Count; i = i + 1) {
+                if (cleanupRows[i].Selected) {
+                    DataTable.SetSelected(cleanupGrid.State(), cleanupGrid.source, i, true);
+                }
+            }
+            DataTable.InvalidateView(cleanupGrid.State());
+        }
+        UpdateCleanupSelectionStats();
+    }
+
+    void SyncMigrationRowsFromCandidates(List<MigrationCandidate> cands) {
+        if (cands == null || cands.Count == 0) { return; }
+        migrationPrepared = true;
+        cachedCandidates = cands;
+        List<MigrationRecord> ledger = MigrationEngine.LoadAndCheckLedger();
+        ledgerRows.Clear();
+        for (int i = 0; i < ledger.Count; i = i + 1) {
+            MigrationRecord r = ledger[i];
+            LedgerRowVm lvm = new LedgerRowVm();
+            lvm.Id = r.id;
+            lvm.Name = r.name != "" ? r.name : r.id;
+            lvm.RouteText = r.sourcePath + " -> " + r.targetPath;
+            lvm.StrategyText = r.strategy;
+            if (r.health == "healthy") { lvm.HealthText = "健康"; }
+            else if (r.health == "broken_target") { lvm.HealthText = "目标丢失"; }
+            else { lvm.HealthText = "链接异常"; }
+            lvm.TagClass = DiskButler.LedgerTagClass(r.health);
+            ledgerRows.Add(lvm);
+        }
+        SyncLedgerEmptyState();
+
+        candidateRows.Clear();
+        for (int i = 0; i < cands.Count; i = i + 1) {
+            MigrationCandidate c = cands[i];
+            CandidateRowVm vm = new CandidateRowVm();
+            vm.Id = c.id;
+            vm.Name = c.name;
+            vm.SourcePath = c.sourcePath;
+            vm.Strategy = c.strategy;
+            vm.EnvKey = c.envKey;
+            vm.ProcessHint = c.processHint;
+            vm.Note = c.note;
+            if (c.strategy == "known_folder") { vm.StrategyLabel = "系统设置"; }
+            else if (c.strategy == "env_var") { vm.StrategyLabel = "环境变量"; }
+            else { vm.StrategyLabel = "保留链接"; }
+            vm.TagClass = DiskButler.CandidateTagClass(c.strategy);
+            vm.SizeText = c.alreadyMigrated ? "已迁移" : DiskScanner.FormatBytes(c.sizeBytes);
+            vm.SizeBytes = c.sizeBytes;
+            vm.StatusText = c.alreadyMigrated ? "已迁移" : "可搬家";
+            candidateRows.Add(vm);
+        }
+        if (candidatesGrid != null) {
+            candidatesGrid.Bind(candidateRows);
+            DataTable.EnsureInit(candidatesGrid.State(), candidatesGrid.descs, candidatesGrid.source);
+            DataTable.Recompute(candidatesGrid.State(), candidatesGrid.descs, candidatesGrid.source);
+            DataTable.InvalidateView(candidatesGrid.State());
+        }
+        if (ledgerGrid != null) {
+            ledgerGrid.Bind(ledgerRows);
+            DataTable.EnsureInit(ledgerGrid.State(), ledgerGrid.descs, ledgerGrid.source);
+            DataTable.Recompute(ledgerGrid.State(), ledgerGrid.descs, ledgerGrid.source);
+            DataTable.InvalidateView(ledgerGrid.State());
+        }
+        migStatusText = "已完成体积测算 · 发现 " + Convert.ToString(cands.Count) + " 个推荐项";
+    }
+
+    void OnAdvisorQuickClean() {
+        if (!advisorScanned || advisorBusy || writeBusy) {
+            OnRunAdvisorScan();
+            return;
+        }
+        pendingAdvisorCleanIds.Clear();
+        long totalBytes = 0L;
+        for (int i = 0; i < allAdvisorRows.Count; i = i + 1) {
+            AdvisorRowVm r = allAdvisorRows[i];
+            if (r.ActionKind == "clean" && r.VerdictBadge == "可直接清理" && !r.NeedAdmin && r.SizeBytes > 0L) {
+                pendingAdvisorCleanIds.Add(r.RefId);
+                totalBytes = totalBytes + r.SizeBytes;
+            }
+        }
+        if (pendingAdvisorCleanIds.Count == 0) {
+            advisorActionHint = "当前没有可直接释放的安全缓存（如需清理系统级项请以管理员运行，或去「垃圾清理」逐项确认）";
+            globalStatus = advisorActionHint;
+            this.GetApp().RequestRedraw();
+            return;
+        }
+        advisorConfirmText = "永久删除 " + Convert.ToString(pendingAdvisorCleanIds.Count) + " 项旧缓存，约 "
+            + DiskScanner.FormatBytes(totalBytes) + "。无法从回收站恢复。需要逐项选择请打开「垃圾清理」。";
+        SetVisible("AdvisorConfirmBar", true);
+        globalStatus = "请核对上方安全清理确认栏";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnAdvisorConfirmClean() {
+        if (!advisorScanned) { return; }
+        SetVisible("AdvisorConfirmBar", false);
+        if (pendingAdvisorCleanIds.Count == 0 || writeBusy || advisorBusy || cleanBusy) { return; }
+        writeBusy = true;
+        List<string> ids = new List<string>();
+        for (int i = 0; i < pendingAdvisorCleanIds.Count; i = i + 1) {
+            ids.Add(pendingAdvisorCleanIds[i]);
+        }
+        pendingAdvisorCleanIds.Clear();
+        advisorActionHint = "正在安全清理 " + Convert.ToString(ids.Count) + " 项垃圾...";
+        globalStatus = advisorActionHint;
+        App app = this.GetApp();
+        app.RequestRedraw();
+
+        Thread.Start(() => {
+            CleanupReport rep = CleanupEngine.RunCleanup(ids, false);
+            app.Post(() => {
+                writeBusy = false;
+                string msg = CleanupSummary(rep);
+                advisorActionHint = msg;
+                globalStatus = msg;
+                RefreshDriveCards();
+                UpdateAdvisorDriveHealth();
+                app.RequestRedraw();
+                // 清理完成后自动刷新向导数值
+                OnRunAdvisorScan();
+            });
+        });
+    }
+
+    void OnAdvisorCancelConfirm() {
+        pendingAdvisorCleanIds.Clear();
+        SetVisible("AdvisorConfirmBar", false);
+        globalStatus = "已取消清理，未删除任何文件";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnAdvisorRowInspect() {
+        if (advisorGrid == null || advisorGrid.State() == null) { return; }
+        int row = advisorGrid.State().HitRow();
+        if (row < 0 || row >= advisorRows.Count) { return; }
+        AdvisorRowVm r = advisorRows[row];
+        advisorActionHint = "[" + r.VerdictBadge + "] " + r.Name + " · " + r.ReasonText;
+        globalStatus = r.PathDisplay != "" ? ("路径：" + r.PathDisplay) : r.ReasonText;
+        App app = this.GetApp();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    void OnAdvisorCellClick() {
+        if (advisorGrid == null || advisorGrid.State() == null) { return; }
+        int row = advisorGrid.State().HitRow();
+        int col = advisorGrid.State().HitCol();
+        if (row < 0 || row >= advisorRows.Count) { return; }
+        if (col != 4) { return; }
+        AdvisorRowVm r = advisorRows[row];
+
+        if (r.ActionKind == "clean") {
+            if (!advisorScanned || r.NeedAdmin || r.VerdictBadge == "需确认") {
+                SwitchTab(2);
+                globalStatus = r.NeedAdmin
+                    ? ("「" + r.Name + "」属于系统级缓存，可在「垃圾清理」确认后按需提权清理")
+                    : ("已跳转到「垃圾清理」，点「开始体检」查看完整明细");
+                this.GetApp().RequestRedraw();
+                return;
+            }
+            pendingAdvisorCleanIds.Clear();
+            pendingAdvisorCleanIds.Add(r.RefId);
+            advisorConfirmText = "确认清理单项「" + r.Name + "」（" + r.SizeText + "）？"
+                + (r.VerdictBadge == "可进回收站" ? "（移入" + PlatformPaths.TrashName() + "，暂不释放空间）" : "（永久删除，无法恢复）");
+            SetVisible("AdvisorConfirmBar", true);
+            globalStatus = "请点击上方「确认处理」执行单项释放";
+            this.GetApp().RequestRedraw();
+        } else if (r.ActionKind == "migrate") {
+            if (!migrationPrepared) { PrepareMigrationMetadata(); }
+            string stratLabel = r.Strategy == "known_folder" ? "系统设置"
+                : (r.Strategy == "env_var" ? "环境变量" : "保留链接");
+            string desc = stratLabel + (r.EnvKey != "" ? (" (" + r.EnvKey + ")") : "") + " · " + r.ReasonText;
+            ApplyMigrationSelection(r.RefId, r.Name, r.PathDisplay, r.Strategy != "" ? r.Strategy : "junction", r.EnvKey, r.ProcessHint, desc);
+            SwitchTab(4);
+            OnMigPreflight();
+        } else {
+            advisorActionHint = "【系统保护说明】" + r.Name + "：" + r.ReasonText;
+            globalStatus = advisorActionHint;
+            this.GetApp().RequestRedraw();
+        }
+    }
+
+    void OnInsightGoCleanup() {
+        SwitchTab(2);
+        if (!cleanupPrepared || cleanupScannedTotal == 0L) {
+            OnScanCleanup();
+        }
+    }
+
+}

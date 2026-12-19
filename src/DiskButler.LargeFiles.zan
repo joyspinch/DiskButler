@@ -1,0 +1,316 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Desktop.Management;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Workplace;
+using Zan.Gui.Charts;
+using Zan.Gui.DataTable;
+using DiskButler.Models;
+using DiskButler.Platform;
+using DiskButler.Engine;
+
+partial class DiskButler {
+    // ==================== 页面 3：大文件专清（红绿灯防误删 + 回收站/移D盘） ====================
+
+    void OnSetLargeMin(long bytes) {
+        largeMinBytes = bytes;
+        SetBtnClass("LargeMin100Btn", bytes == 104857600L);
+        SetBtnClass("LargeMin500Btn", bytes == 524288000L);
+        SetBtnClass("LargeMin1GBBtn", bytes == 1073741824L);
+        globalStatus = "已设定大文件扫描门槛：≥ " + DiskScanner.FormatBytes(bytes);
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnPickLargeRoot() {
+        string init = largeRootPath != "" ? largeRootPath : PlatformPaths.DefaultScanRoot();
+        OpenZanFolderPicker(5, init, "选择要查找大文件的目录（自动避开 " + PlatformPaths.OsName() + " 系统禁区）");
+    }
+
+    void OnScanLargeFiles() {
+        if (largeBusy || writeBusy) { return; }
+        pendingFiles.Clear();
+        SetVisible("LargeConfirmBar", false);
+        largeBusy = true;
+        largeCts = new CancellationTokenSource();
+        CancellationToken tok = largeCts.Token;
+        string root = largeRootPath != "" ? largeRootPath : PlatformPaths.DefaultScanRoot();
+        long minB = largeMinBytes;
+        largeSummaryText = "正在查找 ≥ " + DiskScanner.FormatBytes(minB) + " 的大文件中（已自动跳过系统核心目录）...";
+        globalStatus = "正在并行扫描大文件：" + root;
+        allLargeFiles.Clear();
+        largeFileRows.Clear();
+        if (largeFilesGrid != null) {
+            largeFilesGrid.ClearSelection();
+            largeFilesGrid.Bind(largeFileRows);
+        }
+        SyncLargeEmptyState();
+        App app = this.GetApp();
+        app.RequestRedraw();
+
+        Thread.Start(() => {
+            long t0 = DateTime.GetCurrentUnixMilliseconds();
+            List<LargeFileItem> found = LargeFileEngine.ScanLargeFiles(root, minB, tok, (int hits, long scanned) => {
+                string msg = "8 核并行排查中：已扫描 " + Convert.ToString(scanned) + " 个文件，正在筛选归类大文件...";
+                app.Post(() => {
+                    largeSummaryText = msg;
+                    app.RequestRedraw();
+                });
+            });
+            long elapsed = DateTime.GetCurrentUnixMilliseconds() - t0;
+            app.Post(() => {
+                largeBusy = false;
+                if (tok.IsCancellationRequested) {
+                    largeSummaryText = "大文件扫描已手动停止";
+                    globalStatus = "已停止大文件扫描";
+                } else {
+                    allLargeFiles = found;
+                    RebuildLargeFileRows();
+                    long totalBytes = 0L;
+                    for (int i = 0; i < found.Count; i = i + 1) { totalBytes = totalBytes + found[i].sizeBytes; }
+                    long sec10 = elapsed / 100L;
+                    largeSummaryText = "共发现 " + Convert.ToString(found.Count) + " 个大文件，合计 "
+                        + DiskScanner.FormatBytes(totalBytes) + "（耗时 "
+                        + Convert.ToString(sec10 / 10L) + "." + Convert.ToString(sec10 % 10L)
+                        + " 秒；受保护文件默认拦截防误删）";
+                    globalStatus = "大文件扫描完成";
+                }
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void OnCancelLargeScan() {
+        if (largeCts != null) {
+            largeCts.Cancel();
+            globalStatus = "正在停止大文件扫描...";
+            this.GetApp().RequestRedraw();
+        }
+    }
+
+    void SetLargeFilter(string filter) {
+        largeFilter = filter;
+        pendingFiles.Clear();
+        SetVisible("LargeConfirmBar", false);
+        SetBtnClass("LfFilterAllBtn", filter == "all");
+        SetBtnClass("LfFilterInstBtn", filter == "installer");
+        SetBtnClass("LfFilterVidBtn", filter == "video");
+        SetBtnClass("LfFilterArchBtn", filter == "archive");
+        SetBtnClass("LfFilterProtBtn", filter == "protected");
+        RebuildLargeFileRows();
+        this.GetApp().RequestRedraw();
+    }
+
+    void RebuildLargeFileRows() {
+        largeFileRows.Clear();
+        for (int i = 0; i < allLargeFiles.Count; i = i + 1) {
+            LargeFileItem f = allLargeFiles[i];
+            if (largeFilter == "installer" && f.category != "installer") { continue; }
+            if (largeFilter == "video" && f.category != "video") { continue; }
+            if (largeFilter == "archive" && f.category != "archive") { continue; }
+            if (largeFilter == "protected" && !f.protectedFile) { continue; }
+
+            LargeFileRowVm vm = new LargeFileRowVm();
+            vm.Path = f.path;
+            vm.ModifiedSeconds = f.modifiedSeconds;
+            vm.Name = f.name + (f.ageDays > 0 ? ("（" + Convert.ToString(f.ageDays) + "天前）") : "");
+            vm.Category = f.category;
+            string shortDir = f.path;
+            int sep = shortDir.LastIndexOf(PlatformPaths.Separator());
+            if (sep > 0) { shortDir = shortDir.Substring(0, sep); }
+            if (shortDir.Length > 34) { shortDir = "..." + shortDir.Substring(shortDir.Length - 31); }
+            vm.AdviceText = f.adviceText + " " + shortDir;
+            vm.BadgeText = f.badgeText;
+            vm.TagClass = DiskButler.LargeTagClass(f.protectedFile, f.badgeText, f.category);
+            vm.SizeText = DiskScanner.FormatBytes(f.sizeBytes);
+            vm.SizeBytes = f.sizeBytes;
+            vm.AgeDays = f.ageDays;
+            vm.Protected = f.protectedFile;
+            vm.Selected = false; // 默认绝不自动勾选任何大文件，100% 防止小白误删
+            largeFileRows.Add(vm);
+        }
+        if (largeFilesGrid != null) {
+            largeFilesGrid.ClearSelection();
+            largeFilesGrid.Bind(largeFileRows);
+            DataTable.EnsureInit(largeFilesGrid.State(), largeFilesGrid.descs, largeFilesGrid.source);
+            DataTable.Recompute(largeFilesGrid.State(), largeFilesGrid.descs, largeFilesGrid.source);
+            DataTable.InvalidateView(largeFilesGrid.State());
+        }
+        SyncLargeEmptyState();
+    }
+
+    void OnLargeSelectionChanged() {
+        pendingFiles.Clear();
+        SetVisible("LargeConfirmBar", false);
+        int selCnt = 0;
+        long selBytes = 0L;
+        for (int i = 0; i < largeFileRows.Count; i = i + 1) {
+            LargeFileRowVm vm = largeFileRows[i];
+            bool isSel = (largeFilesGrid != null && largeFilesGrid.source != null && largeFilesGrid.State() != null)
+                ? DataTable.IsSelected(largeFilesGrid.State(), largeFilesGrid.source, i)
+                : vm.Selected;
+            vm.Selected = isSel;
+            if (isSel) {
+                selCnt = selCnt + 1;
+                selBytes = selBytes + vm.SizeBytes;
+            }
+        }
+        if (selCnt > 0) {
+            globalStatus = "已选 " + Convert.ToString(selCnt) + " 个大文件，合计 " + DiskScanner.FormatBytes(selBytes);
+        }
+        App app = this.GetApp();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    void OnLargeCellClick() {
+        if (largeFilesGrid == null || largeFilesGrid.State() == null) { return; }
+        int row = largeFilesGrid.State().HitRow();
+        int col = largeFilesGrid.State().HitCol();
+        if (row < 0 || row >= largeFileRows.Count) { return; }
+        if (col == 4) {
+            string p = largeFileRows[row].Path;
+            int sep = p.LastIndexOf(PlatformPaths.Separator());
+            string parent = sep > 0 ? PlatformPaths.Prefix(p.Substring(0, sep)) : PlatformPaths.DefaultScanRoot();
+            Process.OpenPath(parent);
+            globalStatus = "已打开所在目录：" + parent;
+            App app = this.GetApp();
+            if (app != null) { app.RequestRedraw(); }
+        }
+    }
+
+    void OnSelectSafeLargeFiles() {
+        pendingFiles.Clear();
+        SetVisible("LargeConfirmBar", false);
+        int cnt = 0;
+        if (largeFilesGrid != null) {
+            largeFilesGrid.Bind(largeFileRows);
+            DataTable.EnsureInit(largeFilesGrid.State(), largeFilesGrid.descs, largeFilesGrid.source);
+            DataTable.Recompute(largeFilesGrid.State(), largeFilesGrid.descs, largeFilesGrid.source);
+            largeFilesGrid.ClearSelection();
+            for (int i = 0; i < largeFileRows.Count; i = i + 1) {
+                LargeFileRowVm vm = largeFileRows[i];
+                bool safe = (!vm.Protected && vm.BadgeText == "可进回收站");
+                vm.Selected = safe;
+                if (safe) {
+                    DataTable.SetSelected(largeFilesGrid.State(), largeFilesGrid.source, i, true);
+                    cnt = cnt + 1;
+                }
+            }
+            DataTable.InvalidateView(largeFilesGrid.State());
+        } else {
+            for (int i = 0; i < largeFileRows.Count; i = i + 1) {
+                LargeFileRowVm vm = largeFileRows[i];
+                bool safe = (!vm.Protected && vm.BadgeText == "可进回收站");
+                vm.Selected = safe;
+                if (safe) { cnt = cnt + 1; }
+            }
+        }
+        globalStatus = "已仅勾选 " + Convert.ToString(cnt) + " 个「可进回收站」的安装包/临时大文件（视频、文档与镜像已自动跳过）";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnRequestLargeRecycleConfirm() { ReviewLarge(""); }
+
+    void OnMoveLargeToDrive() {
+        if (largeBusy || writeBusy) { return; }
+        pendingFiles.Clear();
+        SetVisible("LargeConfirmBar", false);
+        if (SelectedLargeCount() == 0) { globalStatus = "请先勾选要整理的文件，已保护的资料不能单独移动"; this.GetApp().RequestRedraw(); return; }
+        OpenZanFolderPicker(6, selectedTargetDrive != "" ? selectedTargetDrive : PlatformPaths.HomeDir(), "选择存放位置，按文件类型建立子文件夹");
+    }
+
+    int SelectedLargeCount() {
+        pendingFiles.Clear();
+        pendingSizes.Clear();
+        pendingTimes.Clear();
+        for (int i = 0; i < largeFileRows.Count; i = i + 1) {
+            LargeFileRowVm vm = largeFileRows[i];
+            bool sel = largeFilesGrid != null && largeFilesGrid.source != null && largeFilesGrid.State() != null
+                ? DataTable.IsSelected(largeFilesGrid.State(), largeFilesGrid.source, i) : vm.Selected;
+            if (sel && !vm.Protected) { pendingFiles.Add(vm.Path); pendingSizes.Add(vm.SizeBytes); pendingTimes.Add(vm.ModifiedSeconds); }
+        }
+        return pendingFiles.Count;
+    }
+
+    void ReviewLarge(string folder) {
+        if (largeBusy || writeBusy) { return; }
+        pendingFiles.Clear();
+        SetVisible("LargeConfirmBar", false);
+        int count = SelectedLargeCount();
+        if (count == 0) { globalStatus = "请先勾选文件，受保护的资料已跳过"; this.GetApp().RequestRedraw(); return; }
+        pendingFolder = folder;
+        largeAcceptText = folder == "" ? "确认移入" + PlatformPaths.TrashName() : "确认分类移动";
+        long bytes = 0L;
+        for (int i = 0; i < count; i = i + 1) { bytes = bytes + pendingSizes[i]; }
+        string summary = Convert.ToString(count) + " 个文件，共 " + DiskScanner.FormatBytes(bytes);
+        if (folder == "") {
+            largeConfirmText = summary + " 将移入" + PlatformPaths.TrashName() + "，清空前仍占空间。若系统提示永久删除，请取消。首个文件：" + pendingFiles[0];
+        } else {
+            string dest = PlatformPaths.Combine(folder, "DiskButler_整理");
+            pendingFolder = dest;
+            largeConfirmText = summary + " 将按类型移动，同名自动编号。原位置将不再保留文件。示例：" + pendingFiles[0] + " → "
+                + PlatformPaths.Combine(dest, LargeFileEngine.CategoryFolder(pendingFiles[0]));
+        }
+        SetVisible("LargeConfirmBar", true);
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnCancelLargeConfirm() {
+        pendingFiles.Clear();
+        SetVisible("LargeConfirmBar", false);
+        globalStatus = "已取消，文件未改动";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnConfirmLargeRecycle() {
+        if (writeBusy || largeBusy || pendingFiles.Count == 0) { return; }
+        writeBusy = true;
+        SetVisible("LargeConfirmBar", false);
+        List<string> paths = pendingFiles;
+        List<long> sizes = pendingSizes;
+        List<long> times = pendingTimes;
+        string folder = pendingFolder;
+        pendingFiles = new List<string>();
+        pendingSizes = new List<long>();
+        pendingTimes = new List<long>();
+        largeSummaryText = folder == "" ? "正在移入" + PlatformPaths.TrashName() : "正在整理文件，跨盘复制后会逐字节核对…";
+        App app = this.GetApp();
+        app.RequestRedraw();
+        Thread.Start(() => {
+            LargeFileActionReport rep = new LargeFileActionReport();
+            for (int i = 0; i < paths.Count; i = i + 1) {
+                if (!PlatformFs.IsPlainFile(paths[i]) || File.GetSize64(paths[i]) != sizes[i]
+                    || (times[i] > 0L && PlatformFs.ModifiedSeconds(paths[i]) != times[i])) {
+                    rep.message = "文件已变化，本次未执行，请重新扫描：" + paths[i]; break;
+                }
+            }
+            if (rep.message == "") {
+                rep = folder == "" ? LargeFileEngine.MoveFilesToRecycleBin(paths) : LargeFileEngine.MoveIntoFolder(paths, folder, true);
+            }
+            app.Post(() => {
+                writeBusy = false;
+                RemoveProcessedLargeFiles();
+                largeSummaryText = rep.message;
+                globalStatus = rep.errors.Count > 0 ? rep.errors[0] : rep.message;
+                RefreshDriveCards();
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void RemoveProcessedLargeFiles() {
+        List<LargeFileItem> keep = new List<LargeFileItem>();
+        for (int i = 0; i < allLargeFiles.Count; i = i + 1) {
+            if (File.Exists(allLargeFiles[i].path)) {
+                keep.Add(allLargeFiles[i]);
+            }
+        }
+        allLargeFiles = keep;
+        RebuildLargeFileRows();
+    }
+
+}

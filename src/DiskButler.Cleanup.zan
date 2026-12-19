@@ -1,0 +1,493 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using Zan.Desktop.Management;
+using Zan.Gui;
+using Zan.Gui.Widget;
+using Zan.Gui.Dialogs;
+using Zan.Gui.Workplace;
+using Zan.Gui.Charts;
+using Zan.Gui.DataTable;
+using DiskButler.Models;
+using DiskButler.Platform;
+using DiskButler.Engine;
+
+partial class DiskButler {
+    // ==================== 页面 2：系统盘智能清理（带二次确认护栏） ====================
+
+    void FoldRules(bool collapse) {
+        if (cleanupGrid == null || cleanupGrid.State() == null) { return; }
+        if (collapse) { DataTable.CollapseAll(cleanupGrid.State()); }
+        else { DataTable.ExpandAll(cleanupGrid.State()); }
+        this.GetApp().RequestRedraw();
+    }
+
+    void SyncCleanupGridBind(bool initOrder) {
+        if (cleanupGrid == null) { return; }
+        cleanupGrid.Bind(cleanupRows);
+        if (initOrder) {
+            DataTable.EnsureInit(cleanupGrid.State(), cleanupGrid.descs, cleanupGrid.source);
+            DataTable.Recompute(cleanupGrid.State(), cleanupGrid.descs, cleanupGrid.source);
+        }
+        DataTable.InvalidateView(cleanupGrid.State());
+    }
+
+    void UpdateCleanupSelectionStats() {
+        int selCount = 0;
+        long selBytes = 0L;
+        for (int i = 0; i < cleanupRows.Count; i = i + 1) {
+            CleanupRowVm vm = cleanupRows[i];
+            bool checkedNow = vm.Selected;
+            if (cleanupGrid != null && cleanupGrid.source != null && cleanupGrid.State() != null) {
+                checkedNow = DataTable.IsSelected(cleanupGrid.State(), cleanupGrid.source, i);
+                vm.Selected = checkedNow;
+            }
+            if (checkedNow) {
+                selCount = selCount + 1;
+                selBytes = selBytes + vm.SizeBytes;
+            }
+        }
+        if (cleanupScannedTotal > 0L) {
+            cleanupTotalText = "已选 " + Convert.ToString(selCount) + " 项 (" + DiskScanner.FormatBytes(selBytes)
+                + ") / 扫描到 " + DiskScanner.FormatBytes(cleanupScannedTotal);
+        } else if (selCount > 0) {
+            cleanupTotalText = "已选 " + Convert.ToString(selCount) + " 项 (" + DiskScanner.FormatBytes(selBytes) + ")";
+        } else if (!cleanBusy) {
+            cleanupTotalText = "共 " + Convert.ToString(cleanupRows.Count) + " 项规则 · 点击「开始体检」";
+        }
+    }
+
+    void ResetCleanupReview() {
+        pendingClean.Clear();
+        specialAction = "";
+        SetVisible("CleanConfirmBar", false);
+    }
+
+    void OnCleanupSelectionChanged() {
+        ResetCleanupReview();
+        UpdateCleanupSelectionStats();
+        App app = this.GetApp();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    void OnCleanupRowInspect() {
+        if (cleanupGrid == null || cleanupGrid.State() == null) { return; }
+        int row = cleanupGrid.State().HitRow();
+        if (row < 0 || row >= cleanupRows.Count) { return; }
+        CleanupRowVm vm = cleanupRows[row];
+        cleanupResultText = vm.Name + " · " + vm.RuleNote;
+        globalStatus = vm.PathDisplay != "" ? ("路径：" + vm.PathDisplay) : vm.RuleNote;
+        App app = this.GetApp();
+        if (app != null) { app.RequestRedraw(); }
+    }
+
+    void OnFindCleanup() {
+        if (cleanupGrid != null) {
+            FoldRules(false);
+            cleanupGrid.OpenFind();
+            App app = this.GetApp();
+            if (app != null) { app.RequestRedraw(); }
+        }
+    }
+
+    void PrepareCleanupMetadata() {
+        cleanupPrepared = true;
+        List<CleanupRuleDef> defs = CleanupEngine.BuildWhitelist();
+        cleanupRows.Clear();
+        cleanupScannedTotal = 0L;
+        for (int i = 0; i < defs.Count; i = i + 1) {
+            CleanupRuleDef d = defs[i];
+            CleanupRowVm vm = new CleanupRowVm();
+            vm.Id = d.id;
+            vm.Name = d.name;
+            vm.Group = d.group;
+            vm.PathDisplay = d.id == "recycle-bin" ? PlatformPaths.TrashName() : (d.paths.Count > 0 ? d.paths[0] : "未找到对应目录");
+            vm.SizeText = "待体检";
+            vm.SizeBytes = 0L;
+            vm.FileCount = 0;
+            vm.RuleNote = d.description;
+            vm.NeedAdmin = d.needAdmin && !Privileges.IsAdmin();
+            vm.SafetyText = vm.NeedAdmin ? "需管理员权限" : (d.moveToRecycleBin ? "移入回收站" : KnowledgeBase.SafetyLabel(d.safety));
+            vm.TagClass = DiskButler.CleanupTagClass(vm.SafetyText);
+            vm.Selected = false;
+            cleanupRows.Add(vm);
+        }
+        if (cleanupGrid != null) {
+            cleanupGrid.ClearSelection();
+            SyncCleanupGridBind(true);
+        }
+        FoldRules(true);
+        cleanupTotalText = "共 " + Convert.ToString(defs.Count) + " 类 · 等待体检";
+    }
+
+    void OnScanCleanup() {
+        if (cleanBusy || advisorBusy || writeBusy) { return; }
+        ResetCleanupReview();
+        pendingAdvisorCleanIds.Clear();
+        advisorScanned = false;
+        cleanBusy = true;
+        cleanupPrepared = true;
+        cleanupScannedTotal = 0L;
+        cleanCts = new CancellationTokenSource();
+        CancellationToken tok = cleanCts.Token;
+        FoldRules(false);
+        SetVisible("ManualScanStatus", true);
+        SetVisible("StopCleanBtn", true);
+        SetVisible("ScanCleanBtn", false);
+        manualScanText = "正在检查临时文件和缓存，扫描不会删除文件。";
+        manualScanPercent = 0;
+        cleanupTotalText = "正在扫描旧缓存...";
+        globalStatus = "正在检查临时文件、应用缓存和回收站，扫描不会删除文件。";
+        App app = this.GetApp();
+        cleanupRows.Clear();
+        if (cleanupGrid != null) {
+            cleanupGrid.ClearSelection();
+            SyncCleanupGridBind(true);
+        }
+        app.RequestRedraw();
+
+        bool inspectTools = advancedOpen && PlatformPaths.IsWindowsHost();
+        long[] runningTotal = new long[1];
+        runningTotal[0] = 0L;
+        long t0 = DateTime.GetCurrentUnixMilliseconds();
+        Thread.Start(() => {
+            CleanupEngine.ScanWithProgress(tok, (CleanupItem it) => {
+                app.Post(() => {
+                    runningTotal[0] = runningTotal[0] + it.size;
+                    cleanupScannedTotal = runningTotal[0];
+                    CleanupRowVm vm = new CleanupRowVm();
+                    vm.Id = it.id;
+                    vm.Name = it.name;
+                    vm.Group = it.group;
+                    vm.PathDisplay = it.id == "recycle-bin" ? PlatformPaths.TrashName() : (it.targetPath != "" ? it.targetPath : (it.paths.Count > 0 ? it.paths[0] : "未找到对应目录"));
+                    vm.SizeText = DiskScanner.FormatBytes(it.size);
+                    vm.SizeBytes = it.size;
+                    vm.FileCount = it.fileCount;
+                    vm.RuleNote = (it.minAgeDays > 0 ? "保留最近 " + Convert.ToString(it.minAgeDays) + " 天的文件。" : "") + it.description;
+                    vm.NeedAdmin = it.needAdmin && !Privileges.IsAdmin();
+                    vm.SafetyText = vm.NeedAdmin ? "需管理员权限" : (it.moveToRecycleBin ? "移入回收站" : KnowledgeBase.SafetyLabel(it.safety));
+                    vm.TagClass = DiskButler.CleanupTagClass(vm.SafetyText);
+                    vm.Selected = it.checkedItem;
+                    cleanupRows.Add(vm);
+                    if (cleanupGrid != null) {
+                        SyncCleanupGridBind(true);
+                        int rowIdx = cleanupRows.Count - 1;
+                        if (rowIdx >= 0 && vm.Selected) {
+                            DataTable.SetSelected(cleanupGrid.State(), cleanupGrid.source, rowIdx, true);
+                        }
+                    }
+                    UpdateCleanupSelectionStats();
+                    app.RequestRedraw();
+                });
+            }, (int finished, int total, string label) => {
+                app.Post(() => {
+                    if (tok.IsCancellationRequested || !cleanBusy) { return; }
+                    if (total > 0) {
+                        int pct = finished * 100 / total;
+                        if (pct < manualScanPercent) { return; }
+                        manualScanPercent = pct;
+                    }
+                    manualScanText = "已检查 " + Convert.ToString(finished) + " / " + Convert.ToString(total) + " 类    ·    " + label;
+                    app.RequestRedraw();
+                });
+            });
+            if (!tok.IsCancellationRequested) {
+                SystemSpecialStatus sp = inspectTools ? CleanupEngine.InspectSystemSpecials() : null;
+                long elapsed = DateTime.GetCurrentUnixMilliseconds() - t0;
+                app.Post(() => {
+                    SetVisible("ManualScanStatus", false);
+                    SetVisible("StopCleanBtn", false);
+                    SetVisible("ScanCleanBtn", true);
+                    cleanBusy = false;
+                    if (sp != null) {
+                        systemChecked = true;
+                        hiberEnabled = sp.hiberEnabled;
+                        hiberSizeText = sp.hiberEnabled ? DiskScanner.FormatBytes(sp.hiberSizeBytes) : "已关闭 (0 B)";
+                        vhdxStatusText = Convert.ToString(sp.vhdxCount) + " 个 · " + DiskScanner.FormatBytes(sp.vhdxTotalBytes);
+                        driverStatusText = Convert.ToString(sp.oldDriverCount) + " 个第三方包";
+                        updateCacheText = "更新缓存 " + DiskScanner.FormatBytes(sp.updateCacheBytes)
+                            + (sp.updatePending ? " (有待重启更新)" : "");
+                    }
+                    cleanupScannedTotal = runningTotal[0];
+                    UpdateCleanupSelectionStats();
+                    long sec10 = elapsed / 100L;
+                    globalStatus = "系统盘深度体检完成（共 " + Convert.ToString(cleanupRows.Count) + " 项，耗时 "
+                        + Convert.ToString(sec10 / 10L) + "." + Convert.ToString(sec10 % 10L) + " 秒）";
+                    app.RequestRedraw();
+                });
+            } else {
+                app.Post(() => {
+                    SetVisible("ManualScanStatus", false);
+                    SetVisible("StopCleanBtn", false);
+                    SetVisible("ScanCleanBtn", true);
+                    cleanBusy = false;
+                    cleanupScannedTotal = runningTotal[0];
+                    UpdateCleanupSelectionStats();
+                    globalStatus = "已手动停止清理体检";
+                    app.RequestRedraw();
+                });
+            }
+        });
+    }
+
+    void OnCancelCleanup() {
+        if (cleanBusy && cleanCts != null) {
+            cleanCts.Cancel();
+            globalStatus = "正在停止体检...";
+            this.GetApp().RequestRedraw();
+        }
+    }
+
+    void OnSelectSafeOnly() {
+        ResetCleanupReview();
+        int cnt = 0;
+        if (cleanupGrid != null) {
+            SyncCleanupGridBind(true);
+            cleanupGrid.ClearSelection();
+            for (int i = 0; i < cleanupRows.Count; i = i + 1) {
+                CleanupRowVm vm = cleanupRows[i];
+                bool safe = (vm.SafetyText == "可安全清理" && vm.SizeBytes > 0L && !vm.NeedAdmin);
+                vm.Selected = safe;
+                if (safe) {
+                    DataTable.SetSelected(cleanupGrid.State(), cleanupGrid.source, i, true);
+                    cnt = cnt + 1;
+                }
+            }
+            DataTable.InvalidateView(cleanupGrid.State());
+        } else {
+            for (int i = 0; i < cleanupRows.Count; i = i + 1) {
+                CleanupRowVm vm = cleanupRows[i];
+                bool safe = (vm.SafetyText == "可安全清理" && vm.SizeBytes > 0L && !vm.NeedAdmin);
+                vm.Selected = safe;
+                if (safe) { cnt = cnt + 1; }
+            }
+        }
+        UpdateCleanupSelectionStats();
+        globalStatus = "已勾选 " + Convert.ToString(cnt) + " 项「可安全清理」条目（请核对后再永久删除）";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnSelectAllCleanup() {
+        ResetCleanupReview();
+        int cnt = 0;
+        if (cleanupGrid != null) {
+            SyncCleanupGridBind(true);
+            cleanupGrid.ClearSelection();
+            for (int i = 0; i < cleanupRows.Count; i = i + 1) {
+                CleanupRowVm vm = cleanupRows[i];
+                bool canSel = vm.SizeBytes > 0L && !vm.NeedAdmin && vm.Id != "recycle-bin";
+                vm.Selected = canSel;
+                if (canSel) {
+                    DataTable.SetSelected(cleanupGrid.State(), cleanupGrid.source, i, true);
+                    cnt = cnt + 1;
+                }
+            }
+            DataTable.InvalidateView(cleanupGrid.State());
+        } else {
+            for (int i = 0; i < cleanupRows.Count; i = i + 1) {
+                CleanupRowVm vm = cleanupRows[i];
+                bool canSel = vm.SizeBytes > 0L && !vm.NeedAdmin && vm.Id != "recycle-bin";
+                vm.Selected = canSel;
+                if (canSel) { cnt = cnt + 1; }
+            }
+        }
+        UpdateCleanupSelectionStats();
+        globalStatus = "已选除回收站外的 " + Convert.ToString(cnt) + " 个有效清理项";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnSelectNoneCleanup() {
+        ResetCleanupReview();
+        if (cleanupGrid != null) {
+            SyncCleanupGridBind(true);
+            cleanupGrid.ClearSelection();
+            DataTable.InvalidateView(cleanupGrid.State());
+        }
+        for (int i = 0; i < cleanupRows.Count; i = i + 1) {
+            cleanupRows[i].Selected = false;
+        }
+        UpdateCleanupSelectionStats();
+        globalStatus = "已取消全部勾选";
+        this.GetApp().RequestRedraw();
+    }
+
+    // 二次防误删确认栏（点击「清理已选项」不会立刻删除，先弹护栏核对）
+    string CleanupSummary(CleanupReport rep) {
+        string text = "永久删除约 " + DiskScanner.FormatBytes(rep.freedBytes);
+        if (rep.recycledFiles > 0) { text = text + " · 移入" + PlatformPaths.TrashName() + " " + DiskScanner.FormatBytes(rep.recycledBytes) + "（仍占空间）"; }
+        if (rep.skippedFiles > 0) { text = text + " · 跳过 " + Convert.ToString(rep.skippedFiles) + " 个只读、占用或已变化的文件"; }
+        if (rep.errors.Count > 0) { text = text + " · " + rep.errors[0]; }
+        return text;
+    }
+
+    void OnRequestCleanupConfirm() {
+        if (writeBusy || cleanBusy || advisorBusy) { globalStatus = "请等待当前操作结束"; this.GetApp().RequestRedraw(); return; }
+        ResetCleanupReview();
+        UpdateCleanupSelectionStats();
+        long permanent = 0L;
+        long trash = 0L;
+        string names = "";
+        for (int i = 0; i < cleanupRows.Count; i = i + 1) {
+            CleanupRowVm vm = cleanupRows[i];
+            if (!vm.Selected || vm.SizeBytes <= 0L || vm.NeedAdmin) { continue; }
+            if (pendingClean.Count < 2) { names = names + (names == "" ? "" : "、") + vm.Name; }
+            pendingClean.Add(vm.Id);
+            if (vm.SafetyText == "移入回收站") { trash = trash + vm.SizeBytes; }
+            else { permanent = permanent + vm.SizeBytes; }
+        }
+        string bin = PlatformPaths.TrashName();
+        if (pendingClean.Count == 0) {
+            cleanupResultText = "请先体检，再勾选有内容且有权限处理的项目";
+        } else if (pendingClean.Contains("recycle-bin") && pendingClean.Count > 1) {
+            pendingClean.Clear();
+            cleanupResultText = "请取消勾选「清空" + bin + "」。为避免误删，清空只能单独操作。";
+        } else {
+            cleanConfirmText = names + (pendingClean.Count > 2 ? "等 " + Convert.ToString(pendingClean.Count) + " 项" : "") + "。";
+            if (permanent > 0L) { cleanConfirmText = cleanConfirmText + "永久删除约 " + DiskScanner.FormatBytes(permanent) + "，无法恢复。"; }
+            if (trash > 0L) { cleanConfirmText = cleanConfirmText + "移入" + bin + "约 " + DiskScanner.FormatBytes(trash) + "，清空前仍占空间。"; }
+            if (pendingClean.Contains("recycle-bin")) { cleanConfirmText = "将永久清空" + bin + "的全部内容，包括其他程序删除的文件。请先还原需要的文件。"; }
+            SetVisible("CleanConfirmBar", true);
+        }
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnCancelCleanupConfirm() {
+        ResetCleanupReview();
+        globalStatus = "已取消，文件未改动";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnConfirmRunCleanup() {
+        if (writeBusy || cleanBusy || advisorBusy) { return; }
+        if (specialAction != "") {
+            string action = specialAction;
+            ResetCleanupReview();
+            if (action == "dism") { RunComponentCleanup(); }
+            else if (action == "hibernate") { RunHibernation(); }
+            return;
+        }
+        if (pendingClean.Count == 0) { return; }
+        List<string> ids = pendingClean;
+        pendingClean = new List<string>();
+        ResetCleanupReview();
+        writeBusy = true;
+        cleanupResultText = "正在按确认清单处理，占用文件会跳过…";
+        App app = this.GetApp();
+        app.RequestRedraw();
+        Thread.Start(() => {
+            CleanupReport rep = CleanupEngine.RunCleanup(ids, false);
+            app.Post(() => {
+                writeBusy = false;
+                advisorScanned = false;
+                cleanupResultText = CleanupSummary(rep);
+                globalStatus = cleanupResultText;
+                RefreshDriveCards();
+                OnScanCleanup();
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void ToggleAdvanced() {
+        advancedOpen = !advancedOpen;
+        SetVisible("WindowsTools", advancedOpen);
+        ResetCleanupReview();
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnToggleHibernation() { ReviewSystemAction("hibernate"); }
+    void OnDismClean() { ReviewSystemAction("dism"); }
+    void ReviewSystemAction(string action) {
+        if (!PlatformPaths.IsWindowsHost() || writeBusy || cleanBusy || advisorBusy) { return; }
+        ResetCleanupReview();
+        if (action == "hibernate" && !systemChecked) {
+            cleanupResultText = "请保持系统工具展开，再点「开始体检」检查休眠状态";
+        } else {
+            specialAction = action;
+            cleanConfirmText = action == "dism" ? "将请求管理员权限，使用 Windows 自带工具删除旧组件，可能需要几分钟。此操作无法从回收站恢复。"
+                : (hiberEnabled ? "确认关闭休眠？Windows 会移除休眠文件，休眠和快速启动将不可用。稍后可重新开启。" : "确认开启休眠？Windows 将在系统盘创建休眠文件，占用一部分空间。");
+            SetVisible("CleanConfirmBar", true);
+        }
+        this.GetApp().RequestRedraw();
+    }
+
+    void RunHibernation() {
+        writeBusy = true;
+        bool targetEnable = !hiberEnabled;
+        globalStatus = targetEnable ? "正在请求提权开启休眠..." : "正在请求提权关闭休眠释放 hiberfil.sys...";
+        App app = this.GetApp();
+        app.RequestRedraw();
+        Thread.Start(() => {
+            int rc = CleanupEngine.SetHibernationEnabled(targetEnable);
+            app.Post(() => {
+                writeBusy = false;
+                if (rc == 0) { hiberEnabled = targetEnable; hiberSizeText = hiberEnabled ? "已开启" : "已关闭"; }
+                globalStatus = rc == 0 ? "休眠设置已更新" : ("操作取消或失败，退出码 " + Convert.ToString(rc));
+                RefreshDriveCards();
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void OnDismAnalyze() {
+        dismStatusText = "分析中...";
+        App app = this.GetApp();
+        app.RequestRedraw();
+        Thread.Start(() => {
+            string outText = CleanupEngine.RunDismAnalyze();
+            app.Post(() => {
+                dismStatusText = "分析完成";
+                cleanupResultText = outText.Length > 180 ? outText.Substring(0, 180) + "..." : outText;
+                globalStatus = "DISM 分析完成";
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void RunComponentCleanup() {
+        writeBusy = true;
+        dismStatusText = "清理中...";
+        App app = this.GetApp();
+        app.RequestRedraw();
+        Thread.Start(() => {
+            int rc = CleanupEngine.RunDismClean();
+            app.Post(() => {
+                writeBusy = false;
+                dismStatusText = (rc == 0 || rc == 3010) ? "清理完成" : ("退出码 " + Convert.ToString(rc));
+                globalStatus = "DISM 清理结束（退出码 " + Convert.ToString(rc) + "）";
+                RefreshDriveCards();
+                app.RequestRedraw();
+            });
+        });
+    }
+
+    void OnPickDupScan() {
+        string dl = PlatformProcess.GetUserFolderPath("downloads");
+        if (dl == "") { dl = PlatformPaths.DefaultScanRoot(); }
+        OpenZanFolderPicker(2, dl, "选择要查找重复大文件 (>=20MB) 的目录");
+    }
+
+    void StartDupScan(string dir) {
+        App app = this.GetApp();
+        cleanupResultText = "正在三段式哈希查重：" + dir + " (>=20MB)...";
+        globalStatus = "查重中：" + dir;
+        app.RequestRedraw();
+        Thread.Start(() => {
+            List<DuplicateGroup> groups = CleanupEngine.FindDuplicateLargeFiles(dir, 20971520L, null);
+            long totalReclaim = 0L;
+            for (int i = 0; i < groups.Count; i = i + 1) {
+                totalReclaim = totalReclaim + groups[i].reclaimableBytes;
+            }
+            app.Post(() => {
+                cleanupResultText = "查重完成（" + dir + "）：发现 "
+                    + Convert.ToString(groups.Count) + " 组重复大文件，可释放 "
+                    + DiskScanner.FormatBytes(totalReclaim);
+                globalStatus = cleanupResultText;
+                app.RequestRedraw();
+            });
+        });
+    }
+
+}
