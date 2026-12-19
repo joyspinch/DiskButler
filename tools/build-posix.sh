@@ -6,7 +6,7 @@ set -euo pipefail
 #   ./tools/build-posix.sh all          # 编译本机程序与全部测试并运行（默认，测试产物放 build/local/tests/）
 #   ./tools/build-posix.sh app          # 仅编译本机开发版桌面主程序（build/local/DiskButler）
 #   ./tools/build-posix.sh test         # 仅编译并运行 4 套单元测试（build/local/tests/）与 GUI 离屏冒烟
-#   ./tools/build-posix.sh release      # 编译本机单文件发布版（-Oz --strip -> build/desktop/<host>/DiskButler）
+#   ./tools/build-posix.sh release      # 编译本机发布版（macOS 生成带图标的 DiskButler.app，Linux 生成单文件 DiskButler）
 #   ./tools/build-posix.sh release-win  # 交叉编译 Windows x64 单文件发布版（build/desktop/win-x64/DiskButler.exe）
 #   ./tools/build-posix.sh release-all  # 同时编译本机发布版 + Windows x64 交叉发布版
 # 可选环境变量：ZAN_SDK, ZAN_PKG_DIR, ZANC, OPT_LEVEL (默认 -O0，release 模式固定 -Oz --strip)
@@ -104,12 +104,61 @@ build_release_native() {
     rel_dir="$ROOT_DIR/build/desktop/$target"
     mkdir -p "$rel_dir"
     echo "=== 编译 DiskButler 本机发布版（$target，-Oz --strip） ==="
-    "$COMPILER" src \
-        "${COMMON_FLAGS[@]}" \
-        "${APP_EMBEDS[@]}" \
-        -Oz --strip \
-        -o "$rel_dir/DiskButler"
-    ls -lh "$rel_dir/DiskButler"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        local app_dir="$rel_dir/DiskButler.app"
+        rm -rf "$app_dir" "$rel_dir/DiskButler"
+        mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
+        "$COMPILER" src \
+            "${COMMON_FLAGS[@]}" \
+            "${APP_EMBEDS[@]}" \
+            -Oz --strip \
+            -o "$app_dir/Contents/MacOS/DiskButler"
+        chmod +x "$app_dir/Contents/MacOS/DiskButler"
+        if [ -f "$ROOT_DIR/packaging/icons/DiskButler.icns" ]; then
+            cp "$ROOT_DIR/packaging/icons/DiskButler.icns" "$app_dir/Contents/Resources/DiskButler.icns"
+        fi
+        cat > "$app_dir/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>DiskButler</string>
+    <key>CFBundleDisplayName</key>
+    <string>磁盘管家</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.diskbutler.app</string>
+    <key>CFBundleVersion</key>
+    <string>1.0.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>DiskButler</string>
+    <key>CFBundleIconFile</key>
+    <string>DiskButler</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+        if command -v codesign >/dev/null 2>&1; then
+            codesign --force --deep --sign - "$app_dir" >/dev/null 2>&1 || true
+        fi
+        touch "$app_dir"
+        du -sh "$app_dir"
+        ls -lh "$app_dir/Contents/MacOS/DiskButler" "$app_dir/Contents/Resources/DiskButler.icns"
+    else
+        "$COMPILER" src \
+            "${COMMON_FLAGS[@]}" \
+            "${APP_EMBEDS[@]}" \
+            -Oz --strip \
+            -o "$rel_dir/DiskButler"
+        ls -lh "$rel_dir/DiskButler"
+    fi
 }
 
 build_release_win() {
@@ -159,6 +208,8 @@ run_tests() {
     local smoke_bin=""
     if [ -x "$OUT_DIR/DiskButler" ]; then
         smoke_bin="$OUT_DIR/DiskButler"
+    elif [ -x "$ROOT_DIR/build/desktop/$(host_target)/DiskButler.app/Contents/MacOS/DiskButler" ]; then
+        smoke_bin="$ROOT_DIR/build/desktop/$(host_target)/DiskButler.app/Contents/MacOS/DiskButler"
     elif [ -x "$ROOT_DIR/build/desktop/$(host_target)/DiskButler" ]; then
         smoke_bin="$ROOT_DIR/build/desktop/$(host_target)/DiskButler"
     fi
