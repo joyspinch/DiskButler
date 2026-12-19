@@ -139,7 +139,7 @@ partial class DiskButler {
         manualScanText = "正在检查临时文件和缓存，扫描不会删除文件。";
         manualScanPercent = 0;
         cleanupTotalText = "正在扫描旧缓存...";
-        globalStatus = "正在检查临时文件、应用缓存和回收站，扫描不会删除文件。";
+        globalStatus = "正在检查临时文件、应用缓存和" + PlatformPaths.TrashName() + "，扫描不会删除文件。";
         App app = this.GetApp();
         cleanupRows.Clear();
         if (cleanupGrid != null) {
@@ -294,7 +294,7 @@ partial class DiskButler {
             }
         }
         UpdateCleanupSelectionStats();
-        globalStatus = "已选除回收站外的 " + Convert.ToString(cnt) + " 个有效清理项";
+        globalStatus = "已选除" + PlatformPaths.TrashName() + "外的 " + Convert.ToString(cnt) + " 个有效清理项";
         this.GetApp().RequestRedraw();
     }
 

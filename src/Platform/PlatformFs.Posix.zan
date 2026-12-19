@@ -179,18 +179,23 @@ public partial class PlatformFs {
     // Linux：设备号不同即外部挂载，/proc、/sys、/dev、U 盘挂载点都算。
     // macOS：根卷经 firmlink 连到 Data 卷上的 /Users 等目录，两块设备算同一个卷；
     //        /System/Volumes/Data 是同一份内容的真实挂载点，扫它会重复计数，按外部挂载跳过。
-    private static bool ForeignMount(string childPath, long dev, long parentDev) {
+    // 遍历前用已有 stat 缓冲取一次 macOS 根卷/Data 卷设备号，避免热循环重复 Alloc + 两次 fstatat。
+    private static void LoadMacSystemDevs(nint st, out long rootDev, out long dataDev) {
+        rootDev = -1L;
+        dataDev = -1L;
+        #if MACOS
+        if (PlatformFs.StatPath("/", true, st)) { rootDev = PlatformFs.StatDev(st); }
+        if (PlatformFs.StatPath("/System/Volumes/Data", true, st)) { dataDev = PlatformFs.StatDev(st); }
+        #endif
+    }
+
+    private static bool ForeignMount(string childPath, long dev, long parentDev, long macRootDev, long macDataDev) {
         if (dev == parentDev) { return false; }
         #if MACOS
         if (PlatformPaths.TrimDir(childPath) == "/System/Volumes/Data") { return true; }
-        nint st = NativeMemory.Alloc(STAT_SIZE);
-        try {
-            bool onRoot = PlatformFs.StatPath("/", true, st) && PlatformFs.StatDev(st) == dev;
-            bool onData = PlatformFs.StatPath("/System/Volumes/Data", true, st) && PlatformFs.StatDev(st) == dev;
-            return !(onRoot || onData);
-        } finally {
-            NativeMemory.Free(st);
-        }
+        bool onRoot = macRootDev != -1L && dev == macRootDev;
+        bool onData = macDataDev != -1L && dev == macDataDev;
+        return !(onRoot || onData);
         #else
         return true;
         #endif
@@ -298,6 +303,9 @@ public partial class PlatformFs {
         nint st = NativeMemory.Alloc(STAT_SIZE);
         try {
             int fd = PlatformFs.PosixDirfd(dirp);
+            long macRootDev = -1L;
+            long macDataDev = -1L;
+            PlatformFs.LoadMacSystemDevs(st, out macRootDev, out macDataDev);
             // 父目录自身的设备号，用来识别“挂在这里的其他卷”
             long parentDev = PlatformFs.StatPath(dirPath, true, st) ? PlatformFs.StatDev(st) : -1L;
             while (true) {
@@ -320,7 +328,7 @@ public partial class PlatformFs {
                     // 挂在别的卷上的目录（/proc、/sys、U 盘挂载点…）按重解析点处理：
                     // 扫描、清理、大文件引擎与跳过目录联接点走同一条路，不会把别的卷算进当前卷
                     if ((attrs & FILE_ATTR_DIRECTORY) != 0
-                        && PlatformFs.ForeignMount(PlatformPaths.Combine(dirPath, name), PlatformFs.StatDev(st), parentDev)) {
+                        && PlatformFs.ForeignMount(PlatformPaths.Combine(dirPath, name), PlatformFs.StatDev(st), parentDev, macRootDev, macDataDev)) {
                         attrs = attrs | FILE_ATTR_REPARSE_POINT;
                     }
                 }
@@ -345,7 +353,10 @@ public partial class PlatformFs {
         long totalBytes = 0L;
         long totalFiles = 0L;
         long rootDev = -1L;
+        long macRootDev = -1L;
+        long macDataDev = -1L;
         try {
+            PlatformFs.LoadMacSystemDevs(st, out macRootDev, out macDataDev);
             if (PlatformFs.StatPath(rootDir, true, st)) { rootDev = PlatformFs.StatDev(st); }
             stack.Add(PlatformPaths.TrimDir(rootDir));
             while (stack.Count > 0) {
@@ -369,7 +380,7 @@ public partial class PlatformFs {
                             // 同设备号的目录占绝大多数，先比设备号再决定要不要拼路径
                             long dev = PlatformFs.StatDev(st);
                             if (dev == rootDev
-                                || !PlatformFs.ForeignMount(PlatformPaths.Combine(cur, name), dev, rootDev)) {
+                                || !PlatformFs.ForeignMount(PlatformPaths.Combine(cur, name), dev, rootDev, macRootDev, macDataDev)) {
                                 stack.Add(PlatformPaths.Combine(cur, name));
                             }
                         } else if (type == S_IFREG) {
@@ -420,7 +431,10 @@ public partial class PlatformFs {
         nint st = NativeMemory.Alloc(STAT_SIZE);
         List<string> stack = new List<string>();
         long rootDev = -1L;
+        long macRootDev = -1L;
+        long macDataDev = -1L;
         try {
+            PlatformFs.LoadMacSystemDevs(st, out macRootDev, out macDataDev);
             if (PlatformFs.StatPath(rootDir, true, st)) { rootDev = PlatformFs.StatDev(st); }
             stack.Add(PlatformPaths.TrimDir(rootDir));
             while (stack.Count > 0) {
@@ -444,7 +458,7 @@ public partial class PlatformFs {
                             if (name == "") { continue; }
                             string sub = PlatformPaths.Combine(cur, name);
                             long dev = PlatformFs.StatDev(st);
-                            if ((dev == rootDev || !PlatformFs.ForeignMount(sub, dev, rootDev))
+                            if ((dev == rootDev || !PlatformFs.ForeignMount(sub, dev, rootDev, macRootDev, macDataDev))
                                 && !PlatformFs.MatchesAnyPrefixLower(sub.ToLower(), skipPrefixes)) {
                                 stack.Add(sub);
                             }
@@ -925,11 +939,15 @@ public partial class PlatformFs {
     public static bool PosixCopyFilePreserve(string src, string dst) {
         FileStream? input = null;
         nint outFile = 0;
+        bool dstCreated = false;
+        bool copyOk = false;
         nint buf = NativeMemory.Alloc(262144);
         try {
             input = FileStream.OpenRead(src);
+            if (input == null || input.IsClosed()) { return false; }
             outFile = PlatformFs.OpenExclusive(dst, "wbx");
-            if (input == null || outFile == 0) { return false; }
+            if (outFile == 0) { return false; }
+            dstCreated = true;
             long left = File.GetSize64(src);
             while (left > 0L) {
                 int n = left > 262144L ? 262144 : (int)left;
@@ -939,11 +957,13 @@ public partial class PlatformFs {
             int status = PlatformFs.FinishWrite(outFile);
             outFile = 0;
             if (status != 0) { return false; }
+            copyOk = true;
         } catch (Exception _ex) {
             return false;
         } finally {
             if (outFile != 0) { PlatformFs.FinishWrite(outFile); }
             if (input != null) { input.Close(); }
+            if (dstCreated && !copyOk) { PlatformFs.PosixUnlink(dst); }
             NativeMemory.Free(buf);
         }
         nint st = NativeMemory.Alloc(STAT_SIZE);

@@ -3,9 +3,9 @@ set -euo pipefail
 
 # macOS / Linux 本地构建与测试脚本
 # 用法：
-#   ./tools/build-posix.sh all    # 编译主程序与全部测试并运行三套测试（默认）
+#   ./tools/build-posix.sh all    # 编译主程序与全部测试并运行全部测试（默认）
 #   ./tools/build-posix.sh app    # 仅编译桌面主程序
-#   ./tools/build-posix.sh test   # 仅编译并运行 SafetyTests / OptimizeTests / PlatformTests
+#   ./tools/build-posix.sh test   # 仅编译并运行 SafetyTests / OptimizeTests / PlatformTests / PosixEngineTests
 # 可选环境变量：ZAN_SDK, ZAN_PKG_DIR, ZANC, OPT_LEVEL (默认 -O0)
 
 MODE="${1:-all}"
@@ -74,7 +74,7 @@ build_app() {
 
 run_tests() {
     echo "=== 编译测试套件 ==="
-    for suite in SafetyTests OptimizeTests PlatformTests; do
+    for suite in SafetyTests OptimizeTests PlatformTests PosixEngineTests; do
         "$COMPILER" "tests/${suite}.zan" src/Models src/Platform src/Engine \
             "${COMMON_FLAGS[@]}" \
             -o "$OUT_DIR/${suite}"
@@ -91,6 +91,9 @@ run_tests() {
 
     echo "=== 运行 PlatformTests ==="
     "$OUT_DIR/PlatformTests"
+
+    echo "=== 运行 PosixEngineTests ==="
+    "$OUT_DIR/PosixEngineTests"
 
     if [ -x "$OUT_DIR/DiskButler" ]; then
         echo "=== 运行 GUI 离屏冒烟测试 ==="

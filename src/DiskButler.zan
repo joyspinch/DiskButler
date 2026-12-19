@@ -502,11 +502,7 @@ partial class DiskButler : Form {
         col.desc.choiceColors.Add(DataTable.Rgb(59, 130, 246));
         col.desc.choices.Add("建议移到E盘");
         col.desc.choiceColors.Add(DataTable.Rgb(59, 130, 246));
-        col.desc.choices.Add("建议移到其他卷");
-        col.desc.choiceColors.Add(DataTable.Rgb(59, 130, 246));
         col.desc.choices.Add("建议移到F盘");
-        col.desc.choiceColors.Add(DataTable.Rgb(59, 130, 246));
-        col.desc.choices.Add("建议移到D盘");
         col.desc.choiceColors.Add(DataTable.Rgb(59, 130, 246));
         col.desc.choices.Add("建议移到其他盘");
         col.desc.choiceColors.Add(DataTable.Rgb(59, 130, 246));

@@ -1,0 +1,236 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using DiskButler.Models;
+using DiskButler.Platform;
+using DiskButler.Engine;
+
+// POSIX（macOS / Linux）核心引擎回归测试：
+// 覆盖 KnowledgeBase、DiskScanner、CleanupEngine、重复文件三段式去重、
+// PosixCopyFilePreserve 失败无残留、MigrationEngine 防护、DiskAdvisor 分诊、LargeFileEngine 分类护栏。
+class PosixEngineTests {
+    static int passed = 0;
+    static int failures = 0;
+
+    static void Check(bool cond, string msg) {
+        if (!cond) {
+            Console.WriteLine("FAIL: " + msg);
+            PosixEngineTests.failures = PosixEngineTests.failures + 1;
+        } else {
+            Console.WriteLine("PASS: " + msg);
+            PosixEngineTests.passed = PosixEngineTests.passed + 1;
+        }
+    }
+
+    static void Main() {
+        #if WINDOWS
+        Console.WriteLine("SKIP: PosixEngineTests is for macOS/Linux.");
+        return;
+        #else
+        string scratch = "/tmp/diskbutler-posix-engine-" + Convert.ToString(PlatformProcess.CurrentPid());
+        if (Directory.Exists(scratch)) { Directory.DeleteRecursive(scratch); }
+        Directory.CreateDirectoryRecursive(scratch);
+        try {
+            PosixEngineTests.TestKnowledgeAndBreakdown(scratch);
+            PosixEngineTests.TestDiskScannerAndCache(scratch);
+            PosixEngineTests.TestCleanupAndDuplicates(scratch);
+            PosixEngineTests.TestCopyPreserveAtomicity(scratch);
+            PosixEngineTests.TestMigrationAndAdvisor();
+            PosixEngineTests.TestLargeFileEngine(scratch);
+        } finally {
+            if (Directory.Exists(scratch)) { Directory.DeleteRecursive(scratch); }
+        }
+
+        Console.WriteLine("SUMMARY: " + Convert.ToString(PosixEngineTests.passed)
+            + " passed, " + Convert.ToString(PosixEngineTests.failures) + " failed");
+        if (PosixEngineTests.failures > 0) {
+            Environment.Exit(1);
+        }
+        #endif
+    }
+
+    #if !WINDOWS
+    static void TestKnowledgeAndBreakdown(string scratch) {
+        PosixEngineTests.Check(KnowledgeBase.RuleCount() >= 40, "KnowledgeBase >= 40 built-in rules");
+        KnowledgeHit? wx = KnowledgeBase.Classify("/Users/demo/Documents/WeChat Files/wxid_1");
+        PosixEngineTests.Check(wx != null && wx.category == NodeCategory.Personal && wx.safety == SafetyLevel.Keep,
+            "KnowledgeBase classifies WeChat Files as Personal/Keep");
+
+        KnowledgeHit prof = KnowledgeBase.ClassifyByProfile(100L * 1048576L, 80L * 1048576L, 0, 0, 0);
+        PosixEngineTests.Check(prof.category == NodeCategory.Personal && prof.safety == SafetyLevel.Keep,
+            "ClassifyByProfile protects >=50MB media");
+
+        ScanNode root = new ScanNode();
+        root.name = "/";
+        root.path = "/";
+        root.size = 1000L;
+        root.category = NodeCategory.Other;
+        ScanNode sys = new ScanNode();
+        sys.name = "System";
+        sys.path = "/System";
+        sys.size = 400L;
+        sys.category = NodeCategory.System;
+        ScanNode custom = new ScanNode();
+        custom.name = "MyStudioApp";
+        custom.path = "/Users/demo/MyStudioApp";
+        custom.size = 300L;
+        custom.category = NodeCategory.Other;
+        ScanNode cache = new ScanNode();
+        cache.name = "Caches";
+        cache.path = "/Users/demo/Library/Caches";
+        cache.size = 100L;
+        cache.category = NodeCategory.Cache;
+        root.children.Add(sys);
+        root.children.Add(custom);
+        root.children.Add(cache);
+
+        CategoryBreakdown bk1 = DiskScanner.ComputeBreakdown(root);
+        PosixEngineTests.Check(bk1.systemBytes == 400L && bk1.cacheBytes == 100L && bk1.otherBytes == 500L && bk1.totalBytes == 1000L,
+            "ComputeBreakdown conserves bytes across categories");
+
+        string ruleFile = scratch + "/custom_rules.json";
+        bool added = KnowledgeBase.AddCustomRuleToFile(ruleFile, "mystudioapp", NodeCategory.Software, SafetyLevel.Keep, "自定义工作室软件", "单元测试标注");
+        PosixEngineTests.Check(added && File.Exists(ruleFile), "AddCustomRuleToFile persists rule JSON");
+        KnowledgeBase.ReclassifyTree(root);
+        PosixEngineTests.Check(custom.category == NodeCategory.Software && custom.friendlyName == "自定义工作室软件",
+            "ReclassifyTree hot-updates node category");
+        CategoryBreakdown bk2 = DiskScanner.ComputeBreakdown(root);
+        PosixEngineTests.Check(bk2.softwareBytes == 300L && bk2.otherBytes == 200L,
+            "ComputeBreakdown reflects hot-updated custom rule");
+    }
+
+    static void TestDiskScannerAndCache(string scratch) {
+        string scanDir = scratch + "/scan_tree";
+        Directory.CreateDirectoryRecursive(scanDir + "/sub_a");
+        File.WriteAllText(scanDir + "/sub_a/data.bin", "0123456789ABCDEF");
+        ScanNode root = DiskScanner.Scan(scanDir, 3, null, null);
+        PosixEngineTests.Check(root.size == 16L && root.fileCount == 1, "DiskScanner measures exact bytes (16)");
+
+        string cacheTag = "posix_test_" + Convert.ToString(PlatformProcess.CurrentPid());
+        string cacheFile = DiskScanner.CacheFilePath(cacheTag);
+        try {
+            DiskScanner.SaveCache(cacheTag, root);
+            ScanNode? loaded = DiskScanner.LoadCache(cacheTag);
+            PosixEngineTests.Check(loaded != null && loaded.size == 16L && loaded.children.Count == 1,
+                "DiskScanner cache save/load roundtrip");
+            CachedScanResult? meta = DiskScanner.LoadCacheWithMeta(cacheTag);
+            PosixEngineTests.Check(meta != null && meta.root != null && meta.savedAtSec > 0L,
+                "DiskScanner LoadCacheWithMeta preserves timestamp");
+        } finally {
+            if (File.Exists(cacheFile)) { File.Delete(cacheFile); }
+        }
+
+        PosixEngineTests.Check(DiskScanner.FormatRelativeTime(1000L, 1020L).Contains("刚刚"), "FormatRelativeTime just now");
+        PosixEngineTests.Check(DiskScanner.FormatRelativeTime(1000L, 1000L + 5L * 86400L).Contains("5 天前"), "FormatRelativeTime days ago");
+    }
+
+    static void TestCleanupAndDuplicates(string scratch) {
+        List<CleanupRuleDef> wl = CleanupEngine.BuildWhitelist();
+        PosixEngineTests.Check(wl.Count >= 5, "CleanupEngine POSIX whitelist populated (" + Convert.ToString(wl.Count) + ")");
+
+        List<string> badIds = new List<string>();
+        badIds.Add("evil-non-whitelist-id");
+        badIds.Add("temp-sub|/etc");
+        CleanupReport badRep = CleanupEngine.RunCleanup(badIds, false);
+        PosixEngineTests.Check(badRep.errors.Count == 2 && badRep.deletedFiles == 0,
+            "RunCleanup rejects unknown and forged paths");
+
+        PosixEngineTests.Check(CleanupEngine.MatchNamePrefix("thumbcache_256.db", "thumbcache_|iconcache_"),
+            "MatchNamePrefix allows matching prefix");
+        PosixEngineTests.Check(!CleanupEngine.MatchNamePrefix("other.db", "thumbcache_|iconcache_"),
+            "MatchNamePrefix blocks non-matching prefix");
+
+        string dupDir = scratch + "/dup_tree";
+        Directory.CreateDirectoryRecursive(dupDir);
+        string payload = "";
+        for (int i = 0; i < 64; i = i + 1) { payload = payload + "DISK_BUTLER_POSIX_DUP_0123456789"; } // 2048 bytes
+        File.WriteAllText(dupDir + "/a.bin", payload);
+        File.WriteAllText(dupDir + "/b.bin", payload);
+        File.WriteAllText(dupDir + "/c.bin", payload + "x");
+        List<DuplicateGroup> dups = CleanupEngine.FindDuplicateLargeFiles(dupDir, 1024L, null);
+        PosixEngineTests.Check(dups.Count == 1 && dups[0].files.Count == 2 && dups[0].reclaimableBytes == 2048L,
+            "FindDuplicateLargeFiles detects exact 2-file duplicate group");
+    }
+
+    static void TestCopyPreserveAtomicity(string scratch) {
+        string src = scratch + "/orig.txt";
+        string dst = scratch + "/copied.txt";
+        File.WriteAllText(src, "preserve-bytes-ok");
+        bool ok = PlatformFs.PosixCopyFilePreserve(src, dst);
+        PosixEngineTests.Check(ok && File.Exists(dst) && File.ReadAllText(dst) == "preserve-bytes-ok",
+            "PosixCopyFilePreserve copies bytes cleanly");
+
+        // 源文件不存在时，绝不能留下空的或残缺的目标文件
+        string missingSrc = scratch + "/does_not_exist.bin";
+        string orphanDst = scratch + "/should_not_exist.bin";
+        bool failCopy = PlatformFs.PosixCopyFilePreserve(missingSrc, orphanDst);
+        PosixEngineTests.Check(!failCopy && !File.Exists(orphanDst),
+            "PosixCopyFilePreserve leaves no orphan dst on missing src");
+
+        // 目标已存在时，独占模式拒绝覆盖且保持原目标完整
+        bool noOverwrite = PlatformFs.PosixCopyFilePreserve(src, dst);
+        PosixEngineTests.Check(!noOverwrite && File.ReadAllText(dst) == "preserve-bytes-ok",
+            "PosixCopyFilePreserve refuses to overwrite existing dst");
+    }
+
+    static void TestMigrationAndAdvisor() {
+        PosixEngineTests.Check(MigrationEngine.BlockedSourceReason("/") != "", "Migration blocks root /");
+        #if MACOS
+        PosixEngineTests.Check(MigrationEngine.BlockedSourceReason("/System") != "", "Migration blocks /System on macOS");
+        #else
+        PosixEngineTests.Check(MigrationEngine.BlockedSourceReason("/usr") != "", "Migration blocks /usr on Linux");
+        #endif
+
+        List<string> procs = MigrationEngine.InferProcessTargets("/Users/demo/.vscode/extensions", "code");
+        PosixEngineTests.Check(procs.Count > 0, "InferProcessTargets derives process hints on POSIX");
+
+        List<AdvisorRowVm> preview = DiskAdvisor.BuildInitialPreview("");
+        bool hasClean = false;
+        bool hasKeep = false;
+        for (int i = 0; i < preview.Count; i = i + 1) {
+            if (preview[i].ActionKind == "clean") { hasClean = true; }
+            if (preview[i].ActionKind == "keep") { hasKeep = true; }
+        }
+        PosixEngineTests.Check(preview.Count >= 4 && hasClean && hasKeep,
+            "DiskAdvisor BuildInitialPreview exposes clean & keep items on POSIX");
+
+        CleanupItem mockSafe = new CleanupItem();
+        mockSafe.id = "user-caches";
+        mockSafe.name = "应用缓存";
+        mockSafe.size = 100L * 1048576L;
+        mockSafe.description = "缓存";
+        AdvisorRowVm r1 = DiskAdvisor.MakeCleanupAdvisorRow(mockSafe, false);
+        AdvisorRowVm r2 = DiskAdvisor.MakeProtectedAdvisorRow("sys-vm", "交换镜像", "/private/var/vm", 500L * 1048576L, "勿删");
+        List<AdvisorRowVm> rows = new List<AdvisorRowVm>();
+        rows.Add(r1);
+        rows.Add(r2);
+        DiskAdvisor.SortBySizeDesc(rows);
+        PosixEngineTests.Check(rows[0].Key == r2.Key && rows[1].Key == r1.Key,
+            "DiskAdvisor SortBySizeDesc sorts largest first");
+    }
+
+    static void TestLargeFileEngine(string scratch) {
+        #if MACOS
+        PosixEngineTests.Check(LargeFileEngine.IsProtectedSystemPath("/System/Library/CoreServices/Finder.app"),
+            "LargeFileEngine blocks /System path on macOS");
+        #endif
+        PosixEngineTests.Check(LargeFileEngine.IsProtectedSystemPath("/usr/bin/env"),
+            "LargeFileEngine blocks /usr path");
+        PosixEngineTests.Check(!LargeFileEngine.IsProtectedSystemPath(scratch + "/installer.dmg"),
+            "LargeFileEngine allows user scratch file");
+
+        LargeFileItem dmg = LargeFileEngine.ClassifyLargeFile(scratch + "/app.dmg", "app.dmg", 200000000L, 0L, 0L);
+        LargeFileItem mp4 = LargeFileEngine.ClassifyLargeFile(scratch + "/clip.mp4", "clip.mp4", 300000000L, 0L, 0L);
+        LargeFileItem vmdk = LargeFileEngine.ClassifyLargeFile(scratch + "/vm.vmdk", "vm.vmdk", 500000000L, 0L, 0L);
+        PosixEngineTests.Check(dmg.adviceLevel == "safe_recycle" && !dmg.protectedFile, "LargeFileEngine classifies .dmg as safe_recycle");
+        PosixEngineTests.Check(mp4.adviceLevel == "move_d" && !mp4.protectedFile, "LargeFileEngine classifies .mp4 as move_d");
+        PosixEngineTests.Check(vmdk.adviceLevel == "protected" && vmdk.protectedFile, "LargeFileEngine locks .vmdk as protected");
+
+        List<string> sysList = new List<string>();
+        sysList.Add("/usr/bin/env");
+        LargeFileActionReport rep = LargeFileEngine.MoveFilesToRecycleBin(sysList);
+        PosixEngineTests.Check(rep.processedCount == 0 && rep.skippedCount == 1,
+            "LargeFileEngine refuses to trash /usr/bin/env");
+    }
+    #endif
+}
