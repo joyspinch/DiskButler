@@ -44,8 +44,14 @@ partial class DiskButler {
     static void SetLargeTagChoices(GridColumn<LargeFileRowVm> col) {
         col.desc.choices.Add("可进回收站");
         col.desc.choiceColors.Add(DataTable.Rgb(16, 185, 129));
+        col.desc.choices.Add("AI模型可回收");
+        col.desc.choiceColors.Add(DataTable.Rgb(139, 92, 246));
         col.desc.choices.Add("建议移到其他盘");
         col.desc.choiceColors.Add(DataTable.Rgb(59, 130, 246));
+        col.desc.choices.Add("建议移到其他卷");
+        col.desc.choiceColors.Add(DataTable.Rgb(59, 130, 246));
+        col.desc.choices.Add("确认后再处理");
+        col.desc.choiceColors.Add(DataTable.Rgb(217, 119, 6));
         col.desc.choices.Add("系统锁定勿删");
         col.desc.choiceColors.Add(DataTable.Rgb(239, 68, 68));
         col.desc.choices.Add("镜像模型勿删");

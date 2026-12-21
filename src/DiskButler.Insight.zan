@@ -212,26 +212,28 @@ partial class DiskButler {
     }
 
     void OpenZanFolderPicker(int purpose, string initialDir, string title) {
-        if (folderPicker == null) {
-            folderPicker = new FilePicker();
+        FilePicker? fp = folderPicker;
+        if (fp == null) {
+            fp = new FilePicker();
             WeakReference<DiskButler> self = new WeakReference<DiskButler>(this);
-            folderPicker.Accepted.Add(() => {
+            fp.Accepted.Add(() => {
                 DiskButler w = self.Target;
                 if (w != null) { w.OnFolderPickerAccepted(); }
             });
-            folderPicker.Cancelled.Add(() => {
+            fp.Cancelled.Add(() => {
                 DiskButler w = self.Target;
                 if (w != null) {
                     w.globalStatus = "已取消目录选择";
                     w.GetApp().RequestRedraw();
                 }
             });
+            folderPicker = fp;
         }
         folderPickerPurpose = purpose;
-        ChildWindows.RegisterComponentPicker(folderPicker);
+        ChildWindows.RegisterComponentPicker(fp);
         App app = this.GetApp();
-        if (app != null) { folderPicker.ApplySkin(app.ThemeMenuIndex()); }
-        folderPicker.BeginFolder(initialDir, title);
+        if (app != null) { fp.ApplySkin(app.ThemeMenuIndex()); }
+        fp.BeginFolder(initialDir, title);
         if (app != null) { app.RequestRedraw(); }
     }
 
@@ -279,6 +281,29 @@ partial class DiskButler {
     void OnPickScanFolder() {
         string init = selectedTargetPath != "" ? selectedTargetPath : PlatformPaths.DefaultScanRoot();
         OpenZanFolderPicker(1, init, "选择要透视占用的文件夹");
+    }
+
+    void OnScanHomeHidden() {
+        string home = PlatformPaths.TrimDir(PlatformPaths.HomeDir());
+        if (home == "" || !Directory.Exists(home)) { return; }
+        if (scanBusy && scanCts != null) {
+            scanCts.Cancel();
+            scanBusy = false;
+        }
+        selectedTargetPath = home;
+        OnStartScan();
+    }
+
+    static long SumHiddenDotBytes(ScanNode node) {
+        if (node == null || node.children == null) { return 0L; }
+        long sum = 0L;
+        for (int i = 0; i < node.children.Count; i = i + 1) {
+            ScanNode ch = node.children[i];
+            if (ch != null && ch.name != "" && ch.name.StartsWith(".") && !ch.path.EndsWith("::__others__")) {
+                sum = sum + ch.size;
+            }
+        }
+        return sum;
     }
 
     void RenderCapacityTreemap(string drv, long usedBytes, long availBytes) {
@@ -434,11 +459,13 @@ partial class DiskButler {
                     UpdateOverviewBreakdown(root, tree);
                     ShowTreeNode(tree);
                     long sec10 = elapsed / 100L;
+                    long hiddenBytes = DiskButler.SumHiddenDotBytes(tree);
+                    string hiddenNote = hiddenBytes > 0L ? (" · 其中隐藏点目录占 " + DiskScanner.FormatBytes(hiddenBytes)) : "";
                     cacheBadgeText = "扫描于 刚刚 · 最新结果";
-                    scanSummaryText = "扫描完成：" + DiskScanner.FormatBytes(tree.size)
+                    scanSummaryText = "扫描完成：" + DiskScanner.FormatBytes(tree.size) + hiddenNote
                         + " · " + Convert.ToString(tree.fileCount) + " 文件（耗时 "
                         + Convert.ToString(sec10 / 10L) + "." + Convert.ToString(sec10 % 10L) + " 秒）";
-                    globalStatus = "8 核并行扫描完成";
+                    globalStatus = "8 核并行扫描完成" + hiddenNote;
                 }
                 app.RequestRedraw();
             });
@@ -533,6 +560,8 @@ partial class DiskButler {
 
     void SelectDetailNode(ScanNode n) {
         selectedDetailNode = n;
+        pendingInsightTrashPath = "";
+        SetVisible("InsightConfirmBar", false);
         detailTitle = n.name != "" ? n.name : n.path;
         detailSubTitle = n.friendlyName != "" ? n.friendlyName : (KnowledgeBase.CategoryLabel(n.category) + "目录");
         detailCatText = KnowledgeBase.CategoryLabel(n.category);
@@ -559,16 +588,20 @@ partial class DiskButler {
 
         detailPath = n.path;
         detailDesc = n.description != "" ? n.description : "普通文件/目录，双击左侧色块或点下方「进入此目录」查看内部占用。";
+        bool canTrash = !n.isReparse && CleanupEngine.CanTrashInsightPath(n.path, n.isDir, n.category, n.safety);
+        SetVisible("InsightTrashBtn", canTrash);
 
         if (n.safety == SafetyLevel.Safe || n.category == NodeCategory.Cache) {
-            detailAdvice = "建议：【可直接清理】这是缓存/临时文件，去「垃圾清理」安全释放即可。";
+            detailAdvice = "建议：【可清理/可回收】这是缓存或模型缓存目录，可去「垃圾清理」或点下方移入" + PlatformPaths.TrashName() + "。";
             SetVisible("InsightQuickCleanBtn", true);
             SetVisible("SendToMigrateBtn", false);
-            detailActionFoot = "请核对缓存用途，确认后将永久删除。";
+            detailActionFoot = "移入" + PlatformPaths.TrashName() + "后可在清空前随时还原。";
         } else if (n.category == NodeCategory.Personal || n.safety == SafetyLevel.Caution) {
-            detailAdvice = "建议：【建议转移 · 千万别删】个人资料/大目录，点下方「转移到其他磁盘」挪走。";
+            detailAdvice = canTrash
+                ? ("建议：【谨慎处理】不用时可移入" + PlatformPaths.TrashName() + "（可还原），仍需使用请转移到" + PlatformPaths.OtherVolumeLabel() + "。")
+                : "建议：【建议转移 · 千万别删】个人资料/大目录，点下方「转移到其他磁盘」挪走。";
             SetVisible("InsightQuickCleanBtn", false);
-            SetVisible("SendToMigrateBtn", true);
+            SetVisible("SendToMigrateBtn", n.isDir);
             detailActionFoot = "搬家前会检查目标位置，完成后可在搬家记录中迁回。";
         } else if (n.category == NodeCategory.System || n.category == NodeCategory.SystemFile) {
             detailAdvice = "建议：【系统锁定 · 请勿删除】" + PlatformPaths.OsName() + " 核心必需文件，请勿手动删除或搬家。";
@@ -576,16 +609,118 @@ partial class DiskButler {
             SetVisible("SendToMigrateBtn", false);
             detailActionFoot = PlatformPaths.IsWindowsHost() ? "系统核心目录已锁定保护；如需给 WinSxS/休眠瘦身，请走「垃圾清理」专用工具。" : "系统核心目录已锁定保护，禁止手动删除或搬家。";
         } else if (n.category == NodeCategory.Software) {
-            detailAdvice = "建议：【已装软件 · 建议转移或卸载】勿直接删文件夹，可点下方转移。";
+            detailAdvice = "建议：【已装软件/工具链 · 建议转移或保留】核心工具链已自动锁定防误删。";
             SetVisible("InsightQuickCleanBtn", false);
-            SetVisible("SendToMigrateBtn", true);
+            SetVisible("SendToMigrateBtn", n.isDir);
             detailActionFoot = "转移后原路径透明兼容，软件可照常打开。";
         } else {
-            detailAdvice = "建议：【先看再动】不确定是什么的目录请先点「打开目录」核实，再决定是否转移。";
+            detailAdvice = "建议：【先看再动】不确定是什么的目录请先点「打开目录」核实，再决定是否转移或回收。";
             SetVisible("InsightQuickCleanBtn", false);
-            SetVisible("SendToMigrateBtn", true);
-            detailActionFoot = "转移不删数据（旧路径仍可用），系统目录自动锁定保护。";
+            SetVisible("SendToMigrateBtn", n.isDir);
+            detailActionFoot = "系统目录与关键工具链自动锁定保护。";
         }
+    }
+
+    void OnRequestInsightTrash() {
+        if (scanBusy || writeBusy) { return; }
+        ScanNode? sel = selectedDetailNode;
+        if (sel == null || sel.isReparse || !CleanupEngine.CanTrashInsightPath(sel.path, sel.isDir, sel.category, sel.safety)) {
+            globalStatus = "该目录受安全保护，禁止直接移入" + PlatformPaths.TrashName();
+            this.GetApp().RequestRedraw();
+            return;
+        }
+        pendingInsightTrashPath = sel.path;
+        pendingInsightTrashIsDir = sel.isDir;
+        pendingInsightTrashBytes = sel.size;
+        string kind = sel.isDir ? "目录" : "文件";
+        insightConfirmText = "确认将" + kind + "「" + (sel.name != "" ? sel.name : sel.path) + "」（"
+            + DiskScanner.FormatBytes(sel.size) + "）移入" + PlatformPaths.TrashName()
+            + "？清空前可随时还原，清空后才真正释放磁盘空间。路径：" + sel.path;
+        SetVisible("InsightConfirmBar", true);
+        globalStatus = "请核对上方移入" + PlatformPaths.TrashName() + "确认栏";
+        this.GetApp().RequestRedraw();
+    }
+
+    void OnCancelInsightTrash() {
+        pendingInsightTrashPath = "";
+        SetVisible("InsightConfirmBar", false);
+        globalStatus = "已取消，文件未改动";
+        this.GetApp().RequestRedraw();
+    }
+
+    static bool PruneTrashedNode(ScanNode? parent, string targetPath, out long removedBytes, out int removedFiles) {
+        removedBytes = 0L;
+        removedFiles = 0;
+        if (parent == null || parent.children == null) { return false; }
+        for (int i = 0; i < parent.children.Count; i = i + 1) {
+            ScanNode ch = parent.children[i];
+            if (ch != null && ch.path == targetPath) {
+                removedBytes = ch.size;
+                removedFiles = ch.fileCount;
+                parent.children.RemoveAt(i);
+                parent.size = parent.size >= removedBytes ? parent.size - removedBytes : 0L;
+                parent.fileCount = parent.fileCount >= removedFiles ? parent.fileCount - removedFiles : 0;
+                return true;
+            }
+        }
+        for (int i = 0; i < parent.children.Count; i = i + 1) {
+            ScanNode ch = parent.children[i];
+            long rb = 0L;
+            int rf = 0;
+            if (ch != null && DiskButler.PruneTrashedNode(ch, targetPath, out rb, out rf)) {
+                removedBytes = rb;
+                removedFiles = rf;
+                parent.size = parent.size >= rb ? parent.size - rb : 0L;
+                parent.fileCount = parent.fileCount >= rf ? parent.fileCount - rf : 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void OnConfirmInsightTrash() {
+        if (writeBusy || scanBusy || pendingInsightTrashPath == "") { return; }
+        string target = pendingInsightTrashPath;
+        bool isDir = pendingInsightTrashIsDir;
+        long estBytes = pendingInsightTrashBytes;
+        pendingInsightTrashPath = "";
+        SetVisible("InsightConfirmBar", false);
+        writeBusy = true;
+        globalStatus = "正在移入" + PlatformPaths.TrashName() + "：" + target;
+        App app = this.GetApp();
+        app.RequestRedraw();
+        Thread.Start(() => {
+            bool ok = isDir ? PlatformFs.MoveDirToRecycleBin(target) : PlatformFs.MoveToRecycleBin(target);
+            app.Post(() => {
+                writeBusy = false;
+                if (!ok) {
+                    globalStatus = "移入" + PlatformPaths.TrashName() + "失败（可能正被占用或无权限）：" + target;
+                    app.RequestRedraw();
+                    return;
+                }
+                ScanNode? cur = currentViewNode;
+                if (cur != null && cur.path == target && navStack.Count > 0) {
+                    int last = navStack.Count - 1;
+                    cur = navStack[last];
+                    navStack.RemoveAt(last);
+                }
+                long rb = 0L;
+                int rf = 0;
+                if (!DiskButler.PruneTrashedNode(rootNode, target, out rb, out rf) && cur != null) {
+                    DiskButler.PruneTrashedNode(cur, target, out rb, out rf);
+                }
+                if (rootNode != null) {
+                    UpdateOverviewBreakdown(selectedTargetPath, rootNode);
+                }
+                if (cur != null) {
+                    ShowTreeNode(cur);
+                }
+                RefreshDriveCards();
+                globalStatus = "已移入" + PlatformPaths.TrashName() + "（" + DiskScanner.FormatBytes(estBytes)
+                    + "），清空" + PlatformPaths.TrashName() + "后即可释放空间：" + target;
+                app.RequestRedraw();
+            });
+        });
     }
 
     void OnOpenDetailFolder() {

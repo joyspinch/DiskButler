@@ -659,9 +659,18 @@
           <label class="page-title">磁盘透视</label>
           <label class="tiny hint">看清每一寸空间被谁占用，单击看解读，双击色块可层层深入</label>
         </div>
+        <button id="ScanHomeHiddenBtn" class="secondary primary small" icon="home" @click="OnScanHomeHidden">主目录 (含隐藏)</button>
         <button id="PickScanFolderBtn" class="secondary small" icon="folder" @click="OnPickScanFolder">选文件夹...</button>
         <button id="StopScanBtn" class="tertiary small" icon="stop" @click="OnCancelScan">停止扫描</button>
       </div>
+
+      <panel id="InsightConfirmBar" data-style="card" class="card confirm-card">
+        <label class="small" style="font-weight: bold;" wrap="true" bind="insightConfirmText"></label>
+        <div class="bar-row">
+          <button id="InsightConfirmTrashBtn" class="error small" icon="trash" @click="OnConfirmInsightTrash">确认移入</button>
+          <button id="InsightCancelTrashBtn" class="tertiary small" @click="OnCancelInsightTrash">取消</button>
+        </div>
+      </panel>
 
       <!-- 顶部空间构成总览立体卡 -->
       <panel data-style="card" class="card overview-card">
@@ -765,6 +774,7 @@
             <button id="OpenFolderBtn" class="secondary small grow" icon="folder" @click="OnOpenDetailFolder">打开目录</button>
             <button id="DrillSelectedBtn" class="secondary small" style="width: 100px;" @click="OnDrillSelected">进入此目录</button>
           </div>
+          <button id="InsightTrashBtn" class="error small" icon="trash" bind:text="trashButtonText" @click="OnRequestInsightTrash">移入回收站</button>
           <button id="InsightQuickCleanBtn" class="secondary primary" icon="trash" @click="OnInsightGoCleanup">去一键清理安全释放</button>
           <button id="SendToMigrateBtn" class="primary" icon="upload" @click="OnMigrateSelected">转移到其他磁盘</button>
           <label class="tiny hint" wrap="true" bind="detailActionFoot"></label>
@@ -883,6 +893,7 @@
             <button id="LfFilterInstBtn" class="tertiary small" @click="OnLargeFilterInstaller">安装包/临时</button>
             <button id="LfFilterVidBtn" class="tertiary small" @click="OnLargeFilterVideo">视频影音</button>
             <button id="LfFilterArchBtn" class="tertiary small" @click="OnLargeFilterArchive">压缩包</button>
+            <button id="LfFilterModelBtn" class="tertiary small" @click="OnLargeFilterModel">AI模型</button>
             <button id="LfFilterProtBtn" class="tertiary small" @click="OnLargeFilterProtected">受保护资料</button>
           </div>
         </div>

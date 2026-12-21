@@ -875,12 +875,22 @@ public partial class PlatformFs {
         #endif
     }
 
-    // 将文件/目录安全移入回收站（比直接物理删除更安全）
+    // 将普通文件安全移入回收站（比直接物理删除更安全）
     public static bool MoveToRecycleBin(string path) {
         if (!PlatformFs.IsPlainFile(path)) { return false; }
+        return PlatformFs.MovePlainEntryToRecycleBin(path);
+    }
+
+    // 将受控普通目录（非挂载点、非符号链接/联接点）整目录原子移入回收站/废纸篓
+    public static bool MoveDirToRecycleBin(string path) {
+        if (!PlatformFs.IsPlainDir(path)) { return false; }
+        return PlatformFs.MovePlainEntryToRecycleBin(path);
+    }
+
+    private static bool MovePlainEntryToRecycleBin(string path) {
         #if WINDOWS
         if (path == null || path.Length == 0) { return false; }
-        string p = path.Replace("/", "\\");
+        string p = PlatformPaths.TrimDir(path.Replace("/", "\\"));
         nint wFrom = Wide.Of(p);
         int wChars = Wide.Length(wFrom);
         // SHFileOperationW 需要双 NUL 结尾

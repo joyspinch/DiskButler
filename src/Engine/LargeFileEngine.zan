@@ -131,13 +131,22 @@ public class LargeFileEngine {
             item.protectedFile = false;
             return item;
         }
-        if (ext == ".vhdx" || ext == ".vhd" || ext == ".vmdk" || ext == ".vdi" || ext == ".gguf" || ext == ".safetensors" || ext == ".ckpt" || ext == ".onnx" || ext == ".pt") {
+        if (ext == ".vhdx" || ext == ".vhd" || ext == ".vmdk" || ext == ".vdi") {
             item.category = "image_model";
-            item.categoryLabel = "虚拟盘/AI模型";
+            item.categoryLabel = "虚拟磁盘";
             item.adviceLevel = "protected";
             item.badgeText = "镜像模型勿删";
-            item.adviceText = "虚拟盘/AI模型勿直接删，请走空间搬家。";
+            item.adviceText = "虚拟机磁盘镜像勿直接删，请走空间搬家。";
             item.protectedFile = true;
+            return item;
+        }
+        if (ext == ".gguf" || ext == ".safetensors" || ext == ".ckpt" || ext == ".onnx" || ext == ".pt") {
+            item.category = "ai_model";
+            item.categoryLabel = "AI本地模型";
+            item.adviceLevel = "caution_recycle";
+            item.badgeText = "AI模型可回收";
+            item.adviceText = "本地大模型权重（默认不选），不用时可移入" + PlatformPaths.TrashName() + "。";
+            item.protectedFile = false;
             return item;
         }
         if (ext == ".bak" || ext == ".old" || ext == ".psd" || ext == ".prproj" || ext == ".aep" || ext == ".pdf" || ext == ".pptx" || ext == ".docx" || ext == ".xlsx" || ext == ".pst" || ext == ".ost" || ext == ".db" || ext == ".sqlite") {
@@ -440,6 +449,7 @@ public class LargeFileEngine {
         LargeFileItem item = LargeFileEngine.ClassifyLargeFile(path, leaf, 0L, 0L, 0L);
         if (item.category == "video") { return "视频"; }
         if (item.category == "archive") { return "压缩包"; }
+        if (item.category == "ai_model") { return "AI模型"; }
         if (item.category == "installer") { return item.ext == ".log" || item.ext == ".dmp" || item.ext == ".tmp" ? "日志和临时文件" : "安装包"; }
         return "其他文件";
     }

@@ -78,6 +78,14 @@ public partial class PlatformFs {
             | FILE_ATTR_RECALL_ON_OPEN | FILE_ATTR_RECALL_ON_DATA_ACCESS)) == 0 && File.Exists(path);
     }
 
+    public static bool IsPlainDir(string path) {
+        if (!PlatformFs.PlainPath(path) || PlatformFs.IsMountPoint(path)) { return false; }
+        int a = PlatformFs.GetFileAttrs(path);
+        return a != -1 && (a & FILE_ATTR_DIRECTORY) != 0
+            && (a & (FILE_ATTR_DEVICE | FILE_ATTR_REPARSE_POINT | FILE_ATTR_SYSTEM)) == 0
+            && Directory.Exists(path);
+    }
+
     #if WINDOWS
     [DllImport("kernel32", EntryPoint = "DeleteFileW")]
     private static extern int WinDeletePlainFile(nint path);

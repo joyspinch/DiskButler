@@ -105,6 +105,7 @@ partial class DiskButler {
         SetBtnClass("LfFilterInstBtn", filter == "installer");
         SetBtnClass("LfFilterVidBtn", filter == "video");
         SetBtnClass("LfFilterArchBtn", filter == "archive");
+        SetBtnClass("LfFilterModelBtn", filter == "ai_model");
         SetBtnClass("LfFilterProtBtn", filter == "protected");
         RebuildLargeFileRows();
         this.GetApp().RequestRedraw();
@@ -117,6 +118,7 @@ partial class DiskButler {
             if (largeFilter == "installer" && f.category != "installer") { continue; }
             if (largeFilter == "video" && f.category != "video") { continue; }
             if (largeFilter == "archive" && f.category != "archive") { continue; }
+            if (largeFilter == "ai_model" && f.category != "ai_model") { continue; }
             if (largeFilter == "protected" && !f.protectedFile) { continue; }
 
             LargeFileRowVm vm = new LargeFileRowVm();

@@ -153,6 +153,7 @@ partial class DiskButler : Form {
         b.Handle("OnCloseTeachCard", () => { DiskButler w = self.Target; if (w != null) { w.OnCloseTeachCard(); } });
         b.Handle("OnSaveTeachRule", () => { DiskButler w = self.Target; if (w != null) { w.OnSaveTeachRule(); } });
 
+        b.Handle("OnScanHomeHidden", () => { DiskButler w = self.Target; if (w != null) { w.OnScanHomeHidden(); } });
         b.Handle("OnPickScanFolder", () => { DiskButler w = self.Target; if (w != null) { w.OnPickScanFolder(); } });
         b.Handle("OnStartScan", () => { DiskButler w = self.Target; if (w != null) { w.OnStartScan(); } });
         b.Handle("OnCancelScan", () => { DiskButler w = self.Target; if (w != null) { w.OnCancelScan(); } });
@@ -161,6 +162,9 @@ partial class DiskButler : Form {
         b.Handle("OnOpenDetailFolder", () => { DiskButler w = self.Target; if (w != null) { w.OnOpenDetailFolder(); } });
         b.Handle("OnDrillSelected", () => { DiskButler w = self.Target; if (w != null) { w.OnDrillSelected(); } });
         b.Handle("OnMigrateSelected", () => { DiskButler w = self.Target; if (w != null) { w.OnMigrateSelected(); } });
+        b.Handle("OnRequestInsightTrash", () => { DiskButler w = self.Target; if (w != null) { w.OnRequestInsightTrash(); } });
+        b.Handle("OnConfirmInsightTrash", () => { DiskButler w = self.Target; if (w != null) { w.OnConfirmInsightTrash(); } });
+        b.Handle("OnCancelInsightTrash", () => { DiskButler w = self.Target; if (w != null) { w.OnCancelInsightTrash(); } });
 
         b.Handle("OnExpandRules", () => { DiskButler w = self.Target; if (w != null) { w.FoldRules(false); } });
         b.Handle("OnCollapseRules", () => { DiskButler w = self.Target; if (w != null) { w.FoldRules(true); } });
@@ -189,6 +193,7 @@ partial class DiskButler : Form {
         b.Handle("OnLargeFilterInstaller", () => { DiskButler w = self.Target; if (w != null) { w.SetLargeFilter("installer"); } });
         b.Handle("OnLargeFilterVideo", () => { DiskButler w = self.Target; if (w != null) { w.SetLargeFilter("video"); } });
         b.Handle("OnLargeFilterArchive", () => { DiskButler w = self.Target; if (w != null) { w.SetLargeFilter("archive"); } });
+        b.Handle("OnLargeFilterModel", () => { DiskButler w = self.Target; if (w != null) { w.SetLargeFilter("ai_model"); } });
         b.Handle("OnLargeFilterProtected", () => { DiskButler w = self.Target; if (w != null) { w.SetLargeFilter("protected"); } });
         b.Handle("OnSelectSafeLargeFiles", () => { DiskButler w = self.Target; if (w != null) { w.OnSelectSafeLargeFiles(); } });
         b.Handle("OnMoveLargeToDrive", () => { DiskButler w = self.Target; if (w != null) { w.OnMoveLargeToDrive(); } });
@@ -222,7 +227,7 @@ partial class DiskButler : Form {
     string globalStatus = "就绪 · 选择上方磁盘即可透视空间构成，系统核心目录已锁定保护";
     string activeSkinName = "obsidian";
     int activeTab = 0;
-    FilePicker folderPicker;
+    FilePicker? folderPicker;
     int folderPickerPurpose = 0; // 1=透视, 2=查重, 3=搬家源, 4=搬家目标, 5=大文件扫描目录
 
     // ---- 帮它认识更多软件（自定义知识库录入） ----
@@ -245,9 +250,9 @@ partial class DiskButler : Form {
     string advisorFilter = "all"; // "all" | "clean" | "migrate" | "keep"
     List<AdvisorRowVm> allAdvisorRows = new List<AdvisorRowVm>();
     List<AdvisorRowVm> advisorRows = new List<AdvisorRowVm>();
-    DataGrid<AdvisorRowVm> advisorGrid;
+    DataGrid<AdvisorRowVm>? advisorGrid;
     List<string> pendingAdvisorCleanIds = new List<string>();
-    CancellationTokenSource advisorCts;
+    CancellationTokenSource advisorCts = new CancellationTokenSource();
     int advisorGen = 0;
     bool advisorBusy = false;
     bool advisorScanned = false;
@@ -281,8 +286,12 @@ partial class DiskButler : Form {
     ScanNode? rootNode;
     ScanNode? currentViewNode;
     ScanNode? selectedDetailNode;
+    string insightConfirmText = "";
+    string pendingInsightTrashPath = "";
+    bool pendingInsightTrashIsDir = false;
+    long pendingInsightTrashBytes = 0L;
     List<ScanNode> navStack = new List<ScanNode>();
-    CancellationTokenSource scanCts;
+    CancellationTokenSource scanCts = new CancellationTokenSource();
     int scanGen = 0;
     bool scanBusy = false;
 
@@ -314,9 +323,9 @@ partial class DiskButler : Form {
     string trashButtonText = "移入回收站";
     bool hiberEnabled = false;
     List<CleanupRowVm> cleanupRows = new List<CleanupRowVm>();
-    DataGrid<CleanupRowVm> cleanupGrid;
+    DataGrid<CleanupRowVm>? cleanupGrid;
     long cleanupScannedTotal = 0L;
-    CancellationTokenSource cleanCts;
+    CancellationTokenSource cleanCts = new CancellationTokenSource();
     int cleanGen = 0;
     bool cleanBusy = false;
     bool cleanupPrepared = false;
@@ -332,8 +341,8 @@ partial class DiskButler : Form {
     bool largeHasRows = false;
     List<LargeFileItem> allLargeFiles = new List<LargeFileItem>();
     List<LargeFileRowVm> largeFileRows = new List<LargeFileRowVm>();
-    DataGrid<LargeFileRowVm> largeFilesGrid;
-    CancellationTokenSource largeCts;
+    DataGrid<LargeFileRowVm>? largeFilesGrid;
+    CancellationTokenSource largeCts = new CancellationTokenSource();
     int largeGen = 0;
     bool largeBusy = false;
 
@@ -360,11 +369,11 @@ partial class DiskButler : Form {
     List<object> targetDriveCards = new List<object>();
     List<CandidateRowVm> candidateRows = new List<CandidateRowVm>();
     List<LedgerRowVm> ledgerRows = new List<LedgerRowVm>();
-    DataGrid<CandidateRowVm> candidatesGrid;
-    DataGrid<LedgerRowVm> ledgerGrid;
+    DataGrid<CandidateRowVm>? candidatesGrid;
+    DataGrid<LedgerRowVm>? ledgerGrid;
     List<MigrationCandidate> cachedCandidates = new List<MigrationCandidate>();
     CancellationTokenSource? migCts;
-    CancellationTokenSource migMeasureCts;
+    CancellationTokenSource migMeasureCts = new CancellationTokenSource();
     bool migBusy = false;
     bool migMeasuring = false;
     bool migrationPrepared = false;
@@ -386,8 +395,8 @@ partial class DiskButler : Form {
     List<StartupAuditItem> allStartups = new List<StartupAuditItem>();
     List<StartupRowVm> startupRows = new List<StartupRowVm>();
     List<MemoryRowVm> memoryRows = new List<MemoryRowVm>();
-    DataGrid<StartupRowVm> startupGrid;
-    DataGrid<MemoryRowVm> memoryGrid;
+    DataGrid<StartupRowVm>? startupGrid;
+    DataGrid<MemoryRowVm>? memoryGrid;
     bool auditLoaded = false;
 
     static string UiPrefsPath() {
@@ -482,6 +491,8 @@ partial class DiskButler : Form {
         pendingFiles.Clear();
         SetVisible("LargeConfirmBar", false);
         SetVisible("StartupConfirmBar", false);
+        SetVisible("InsightConfirmBar", false);
+        SetVisible("InsightTrashBtn", false);
         SetVisible("InsightQuickCleanBtn", false);
         InitTeachSelects();
         InitDataGrids();
@@ -638,7 +649,7 @@ partial class DiskButler : Form {
     bool crushMotion = true;
     bool crushSound = true;
     bool crushDemo = false;
-    CancellationTokenSource crushStop;
+    CancellationTokenSource crushStop = new CancellationTokenSource();
     string moreToolsText = "更多工具  +";
     string motionLabel = "动效已开";
     string soundLabel = "音效已开";
@@ -679,6 +690,8 @@ partial class DiskButler : Form {
         SetVisible("MigProcessAlertBar", false);
         ResetCleanupReview();
         pendingFiles.Clear();
+        pendingInsightTrashPath = "";
+        SetVisible("InsightConfirmBar", false);
         SetVisible("LargeConfirmBar", false);
         SetVisible("StartupConfirmBar", false);
 

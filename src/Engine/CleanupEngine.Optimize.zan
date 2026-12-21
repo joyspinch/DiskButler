@@ -18,7 +18,7 @@ public class CacheProgress {
 }
 
 internal class CacheEntry {
-    public string path;
+    public string path = "";
     public long size;
     public long seconds;
     public bool selected = true;
@@ -38,7 +38,7 @@ public class CachePlan {
     private long cutoff;
     private bool ready = false;
     private long lastUpdate;
-    private Action<CacheProgress> notify;
+    private Action<CacheProgress>? notify;
 
     public static int BrowserCount() {
         #if WINDOWS
@@ -92,14 +92,15 @@ public class CachePlan {
     }
 
     private void Publish(int source, bool done) {
-        if (notify == null) { return; }
+        Action<CacheProgress>? cb = notify;
+        if (cb == null) { return; }
         CacheProgress p = new CacheProgress();
         p.source = source;
         p.bytes = Bytes(source);
         p.files = Count(source);
         p.skipped = Skipped(source);
         p.done = done;
-        notify(p);
+        cb(p);
         lastUpdate = DateTime.GetCurrentUnixMilliseconds();
     }
 

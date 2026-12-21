@@ -21,6 +21,15 @@ public partial class MigrationEngine {
         MigrationEngine.AddDirCandidate(list, "env-ollama", "Ollama 大模型权重 (.ollama)",
             home + "/.ollama/models", "junction", "", "ollama",
             "迁移数十 GB 本地大模型；" + linkNote);
+        MigrationEngine.AddDirCandidate(list, "env-modelscope", "ModelScope 魔搭模型缓存",
+            home + "/.cache/modelscope/hub", "junction", "", "python",
+            "迁移魔搭本地 AI 模型缓存；" + linkNote);
+        MigrationEngine.AddDirCandidate(list, "env-lmstudio", "LM Studio 本地大模型 (.lmstudio)",
+            home + "/.lmstudio/models", "junction", "", "LM Studio",
+            "迁移 LM Studio 下载的 GGUF / MLX 大模型；" + linkNote);
+        MigrationEngine.AddDirCandidate(list, "env-omlx", "oMLX 本地大模型 (.omlx)",
+            home + "/.omlx/models", "junction", "", "omlx",
+            "迁移 oMLX 下载的本地 MLX 模型；" + linkNote);
         MigrationEngine.AddDirCandidate(list, "env-hf", "HuggingFace 模型缓存",
             home + "/.cache/huggingface", "junction", "", "python",
             "迁移 AI 模型权重；" + linkNote);

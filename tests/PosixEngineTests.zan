@@ -37,6 +37,7 @@ class PosixEngineTests {
             PosixEngineTests.TestCopyPreserveAtomicity(scratch);
             PosixEngineTests.TestMigrationAndAdvisor();
             PosixEngineTests.TestLargeFileEngine(scratch);
+            PosixEngineTests.TestHiddenModelsAndDirTrash(scratch);
         } finally {
             if (Directory.Exists(scratch)) { Directory.DeleteRecursive(scratch); }
         }
@@ -222,15 +223,84 @@ class PosixEngineTests {
         LargeFileItem dmg = LargeFileEngine.ClassifyLargeFile(scratch + "/app.dmg", "app.dmg", 200000000L, 0L, 0L);
         LargeFileItem mp4 = LargeFileEngine.ClassifyLargeFile(scratch + "/clip.mp4", "clip.mp4", 300000000L, 0L, 0L);
         LargeFileItem vmdk = LargeFileEngine.ClassifyLargeFile(scratch + "/vm.vmdk", "vm.vmdk", 500000000L, 0L, 0L);
+        LargeFileItem st = LargeFileEngine.ClassifyLargeFile(scratch + "/model.safetensors", "model.safetensors", 500000000L, 0L, 0L);
         PosixEngineTests.Check(dmg.adviceLevel == "safe_recycle" && !dmg.protectedFile, "LargeFileEngine classifies .dmg as safe_recycle");
         PosixEngineTests.Check(mp4.adviceLevel == "move_d" && !mp4.protectedFile, "LargeFileEngine classifies .mp4 as move_d");
         PosixEngineTests.Check(vmdk.adviceLevel == "protected" && vmdk.protectedFile, "LargeFileEngine locks .vmdk as protected");
+        PosixEngineTests.Check(st.category == "ai_model" && st.adviceLevel != "safe_recycle" && !st.protectedFile,
+            "LargeFileEngine allows manual trash for .safetensors without safe_recycle auto-pick");
 
         List<string> sysList = new List<string>();
         sysList.Add("/usr/bin/env");
         LargeFileActionReport rep = LargeFileEngine.MoveFilesToRecycleBin(sysList);
         PosixEngineTests.Check(rep.processedCount == 0 && rep.skippedCount == 1,
             "LargeFileEngine refuses to trash /usr/bin/env");
+    }
+
+    static void TestHiddenModelsAndDirTrash(string scratch) {
+        KnowledgeHit? ms = KnowledgeBase.Classify("/Users/demo/.cache/modelscope/hub/models/Qwen/Qwen-Image");
+        KnowledgeHit? lms = KnowledgeBase.Classify("/Users/demo/.lmstudio/models/lmstudio-community/Qwen");
+        KnowledgeHit? omlx = KnowledgeBase.Classify("/Users/demo/.omlx/models/mlx-community/Qwen");
+        KnowledgeHit? hb = KnowledgeBase.Classify("/Users/demo/.homebrew/Cellar");
+        KnowledgeHit? zt = KnowledgeBase.Classify("/Users/demo/.zan-tools/jdk17");
+        PosixEngineTests.Check(ms != null && ms.category == NodeCategory.Cache && ms.safety == SafetyLevel.Caution,
+            "KnowledgeBase recognizes .cache/modelscope as Cache/Caution");
+        PosixEngineTests.Check(lms != null && lms.safety == SafetyLevel.Caution && omlx != null && omlx.safety == SafetyLevel.Caution,
+            "KnowledgeBase recognizes .lmstudio/models and .omlx/models as Caution");
+        PosixEngineTests.Check(hb != null && hb.safety == SafetyLevel.Keep && zt != null && zt.safety == SafetyLevel.Keep,
+            "KnowledgeBase locks .homebrew and .zan-tools as Keep");
+
+        string home = PlatformPaths.HomeDir();
+        PosixEngineTests.Check(!CleanupEngine.CanTrashInsightPath(home, true, NodeCategory.Other, SafetyLevel.Caution),
+            "CanTrashInsightPath blocks HomeDir itself");
+        PosixEngineTests.Check(!CleanupEngine.CanTrashInsightPath(home + "/.homebrew", true, NodeCategory.Software, SafetyLevel.Caution),
+            "CanTrashInsightPath blocks .homebrew even if safety overridden");
+        PosixEngineTests.Check(!CleanupEngine.CanTrashInsightPath(home + "/.zan-tools", true, NodeCategory.Software, SafetyLevel.Caution),
+            "CanTrashInsightPath blocks .zan-tools");
+        PosixEngineTests.Check(!CleanupEngine.CanTrashInsightPath(home + "/.cache", true, NodeCategory.Cache, SafetyLevel.Caution),
+            "CanTrashInsightPath blocks root .cache directory");
+
+        // 测试整目录移入废纸篓（仅核对并清理本次测试新建的唯一目录，绝不触碰用户废纸篓其他条目）
+        string tok = "dbdir-" + Convert.ToString(PlatformProcess.CurrentPid()) + "-" + Convert.ToString(DateTime.GetCurrentUnixMilliseconds());
+        string modelDir = scratch + "/" + tok;
+        Directory.CreateDirectoryRecursive(modelDir + "/shards");
+        File.WriteAllText(modelDir + "/shards/weight.safetensors", "MODEL_SHARD_DATA_0123456789");
+        bool dirTrashed = PlatformFs.MoveDirToRecycleBin(modelDir);
+        PosixEngineTests.Check(dirTrashed && !Directory.Exists(modelDir), "MoveDirToRecycleBin moves whole directory atomically");
+        if (dirTrashed) {
+            string trashFiles = "";
+            string trashInfo = "";
+            #if MACOS
+            trashFiles = home + "/.Trash";
+            #else
+            string dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+            if (dataHome == null || dataHome == "") { dataHome = home + "/.local/share"; }
+            trashFiles = dataHome + "/Trash/files";
+            trashInfo = dataHome + "/Trash/info";
+            #endif
+            List<string> dirs = Directory.GetDirectories(trashFiles);
+            string hit = "";
+            for (int i = 0; i < dirs.Count; i = i + 1) {
+                if (dirs[i] == tok || dirs[i].StartsWith(tok + ".")) { hit = dirs[i]; }
+            }
+            PosixEngineTests.Check(hit != "" && File.Exists(trashFiles + "/" + hit + "/shards/weight.safetensors"),
+                "Trashed directory preserves nested model files intact");
+            if (hit != "") {
+                Directory.DeleteRecursive(trashFiles + "/" + hit);
+                #if !MACOS
+                if (File.Exists(trashInfo + "/" + hit + ".trashinfo")) { File.Delete(trashInfo + "/" + hit + ".trashinfo"); }
+                #endif
+            }
+        }
+
+        // 测试 model-trash| 伪造路径拦截
+        List<string> forged = new List<string>();
+        forged.Add("model-trash|/etc");
+        forged.Add("model-trash|" + home + "/.lmstudio/models");
+        forged.Add("model-trash|" + home + "/.homebrew/Cellar");
+        CleanupReport forgedRep = CleanupEngine.RunCleanup(forged, false);
+        PosixEngineTests.Check(forgedRep.errors.Count == 3 && forgedRep.recycledFiles == 0,
+            "RunCleanup rejects forged model-trash paths");
     }
     #endif
 }

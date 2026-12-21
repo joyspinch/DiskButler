@@ -21,6 +21,8 @@ public class CleanupRuleDef {
     public int minAgeDays;
     public bool needAdmin;
     public bool expandSubdirs;
+    public bool wholeDirToTrash;  // 展开出的模型子目录按整目录原子移入回收站/废纸篓
+    public int expandDepth;       // 子目录展开层数（1=直接子目录，2=厂商/模型两级目录）
     public string namePrefixFilter;
     public bool subdirsOnly;      // 展开时只列子目录，不把根层散落文件单独成行
     public string subItemLabel;   // 展开子项的行名前缀，空则为“临时子目录”
@@ -37,6 +39,8 @@ public class CleanupRuleDef {
         this.minAgeDays = 0;
         this.needAdmin = false;
         this.expandSubdirs = false;
+        this.wholeDirToTrash = false;
+        this.expandDepth = 1;
         this.namePrefixFilter = "";
         this.subdirsOnly = false;
         this.subItemLabel = "";
@@ -124,6 +128,100 @@ public partial class CleanupEngine {
             }
         }
         return false;
+    }
+
+    // 校验整目录移入回收站/废纸篓的 AI 模型子目录是否严格位于受控模型库根下且层级精确匹配
+    public static bool IsSafeModelTrashTargetPath(string candidate, out string matchedRoot, out int matchedDepth) {
+        matchedRoot = "";
+        matchedDepth = 0;
+        if (candidate == null || candidate.Trim() == "") { return false; }
+        if (!PlatformFs.IsPlainDir(candidate)) { return false; }
+        string norm = CleanupEngine.NormalizeWinPath(candidate);
+        if (norm == "" || PlatformPaths.IsRoot(norm)) { return false; }
+        string sep = PlatformPaths.Separator();
+        #if WINDOWS
+        string cmp = norm.ToLower();
+        #else
+        string cmp = norm;
+        #endif
+        List<CleanupRuleDef> defs = CleanupEngine.BuildWhitelist();
+        for (int i = 0; i < defs.Count; i = i + 1) {
+            CleanupRuleDef d = defs[i];
+            if (!d.expandSubdirs || !d.wholeDirToTrash) { continue; }
+            int dep = d.expandDepth >= 2 ? 2 : 1;
+            for (int p = 0; p < d.paths.Count; p = p + 1) {
+                string rawRoot = CleanupEngine.NormalizeWinPath(d.paths[p]);
+                if (rawRoot == "") { continue; }
+                #if WINDOWS
+                string r = rawRoot.ToLower();
+                #else
+                string r = rawRoot;
+                #endif
+                if (!cmp.StartsWith(r + sep) || cmp.Length <= r.Length + 1) { continue; }
+                string rel = norm.Substring(rawRoot.Length + sep.Length);
+                List<string> segs = rel.Split(sep);
+                if (segs.Count != dep) { continue; }
+                bool validSegs = true;
+                for (int k = 0; k < segs.Count; k = k + 1) {
+                    if (segs[k] == "" || segs[k] == "." || segs[k] == "..") { validSegs = false; }
+                }
+                if (!validSegs) { continue; }
+                if (dep == 1 && !CleanupEngine.MatchNamePrefix(segs[0], d.namePrefixFilter)) { continue; }
+                matchedRoot = rawRoot;
+                matchedDepth = dep;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 校验「磁盘透视」中选中的目录或文件是否允许安全移入回收站/废纸篓：
+    // 严禁触碰系统目录、知识库标记为 Keep（请勿删除）的目录、用户主目录本身及顶层桌面/文档/密钥/工具链目录。
+    public static bool CanTrashInsightPath(string candidate, bool isDir, NodeCategory category, SafetyLevel safety) {
+        if (candidate == null || candidate.Trim() == "" || candidate.EndsWith("::__others__")) { return false; }
+        if (category == NodeCategory.System || category == NodeCategory.SystemFile || safety == SafetyLevel.Keep) {
+            return false;
+        }
+        if (LargeFileEngine.IsProtectedSystemPath(candidate)) { return false; }
+        string norm = CleanupEngine.NormalizeWinPath(candidate);
+        if (norm == "" || PlatformPaths.IsRoot(norm)) { return false; }
+        if (isDir) {
+            if (!PlatformFs.IsPlainDir(norm)) { return false; }
+        } else {
+            if (!PlatformFs.IsPlainFile(norm) || (PlatformFs.GetFileAttrs(norm) & PlatformFs.FILE_ATTR_READONLY) != 0) {
+                return false;
+            }
+            string leaf = norm.Substring(norm.LastIndexOf(PlatformPaths.Separator()) + 1);
+            if (LargeFileEngine.ClassifyLargeFile(norm, leaf, 0L, 0L, 0L).protectedFile) { return false; }
+        }
+        string homeNorm = CleanupEngine.NormalizeWinPath(PlatformPaths.HomeDir());
+        string lower = norm.Replace("\\", "/").ToLower();
+        string homeLower = homeNorm.Replace("\\", "/").ToLower();
+        if (homeLower != "") {
+            if (lower == homeLower) { return false; }
+            if (lower.StartsWith(homeLower + "/")) {
+                string rel = lower.Substring(homeLower.Length + 1);
+                string[] guardedRoots = new string[] {
+                    ".ssh", ".gnupg", ".pki", ".aws", ".homebrew", ".zan-tools", ".zcode", ".rustup",
+                    ".codex", ".docker", "library/keychains", "library/accounts",
+                    "library/containers", "library/preferences", "appdata/roaming"
+                };
+                for (int i = 0; i < guardedRoots.Length; i = i + 1) {
+                    if (rel == guardedRoots[i] || rel.StartsWith(guardedRoots[i] + "/")) { return false; }
+                }
+                string[] noWholeTrash = new string[] {
+                    "desktop", "documents", "downloads", "pictures", "movies", "music", "videos", "public",
+                    "library", "library/application support", "library/caches", "appdata", "appdata/local",
+                    ".config", ".local", ".local/share", ".cache", ".trash", ".lmstudio", ".omlx", ".ollama"
+                };
+                for (int i = 0; i < noWholeTrash.Length; i = i + 1) {
+                    if (rel == noWholeTrash[i]) { return false; }
+                }
+            } else if (PlatformFs.IsOnSystemVolume(norm)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static List<string> AllowedTempRoots() {
@@ -446,6 +544,44 @@ public partial class CleanupEngine {
             mediaCache.paths.Add(roaming + "\\WeChat\\log");
         }
         rules.Add(mediaCache);
+
+        if (userProf != "") {
+            CleanupRuleDef winHf = new CleanupRuleDef();
+            winHf.id = "win-ai-models-hf";
+            winHf.name = "隐藏 AI 模型缓存 · HuggingFace (.cache\\huggingface\\hub)";
+            winHf.group = "开发与 AI 缓存";
+            winHf.kind = "data";
+            winHf.safety = SafetyLevel.Caution;
+            winHf.moveToRecycleBin = true;
+            winHf.minAgeDays = 0;
+            winHf.expandSubdirs = true;
+            winHf.subdirsOnly = true;
+            winHf.wholeDirToTrash = true;
+            winHf.expandDepth = 1;
+            winHf.namePrefixFilter = "models--|datasets--";
+            winHf.subItemLabel = "HF 模型 · ";
+            winHf.description = "按具体模型逐项列出 HuggingFace 权重，勾选后整目录移入回收站。";
+            winHf.paths.Add(userProf + "\\.cache\\huggingface\\hub");
+            rules.Add(winHf);
+
+            CleanupRuleDef winLocalModels = new CleanupRuleDef();
+            winLocalModels.id = "win-ai-models-local";
+            winLocalModels.name = "隐藏本地大模型 · ModelScope / LM Studio";
+            winLocalModels.group = "开发与 AI 缓存";
+            winLocalModels.kind = "data";
+            winLocalModels.safety = SafetyLevel.Caution;
+            winLocalModels.moveToRecycleBin = true;
+            winLocalModels.minAgeDays = 0;
+            winLocalModels.expandSubdirs = true;
+            winLocalModels.subdirsOnly = true;
+            winLocalModels.wholeDirToTrash = true;
+            winLocalModels.expandDepth = 2;
+            winLocalModels.subItemLabel = "本地模型 · ";
+            winLocalModels.description = "自动展开 ModelScope 与 LM Studio 本地模型目录，勾选后整目录移入回收站。";
+            winLocalModels.paths.Add(userProf + "\\.cache\\modelscope\\hub\\models");
+            winLocalModels.paths.Add(userProf + "\\.lmstudio\\models");
+            rules.Add(winLocalModels);
+        }
         #else
         // macOS / Linux 只列公认可再生的目录，不做整目录通配
         CleanupEngine.BuildPosixWhitelist(rules);
@@ -454,7 +590,7 @@ public partial class CleanupEngine {
         // 不清理刚写入的缓存。日志、开发依赖和系统项交给用户逐项决定。
         for (int i = 0; i < rules.Count; i = i + 1) {
             CleanupRuleDef rule = rules[i];
-            if (rule.minAgeDays < 1) { rule.minAgeDays = 1; }
+            if (!rule.wholeDirToTrash && rule.minAgeDays < 1) { rule.minAgeDays = 1; }
             if (rule.needAdmin || rule.id == "dev-pkg-cache" || rule.id == "posix-dev-cache" || rule.id == "wer-reports"
                 || rule.id == "crash-dumps" || rule.id == "posix-ide-cache" || rule.id == "linux-jetbrains-cache" || rule.id == "ide-cache") {
                 rule.safety = SafetyLevel.Caution;
@@ -656,10 +792,11 @@ public partial class CleanupEngine {
         long cutoff = d.minAgeDays > 0
             ? nowTicks - (long)d.minAgeDays * CleanupEngine.ONE_DAY_FILETIME_TICKS
             : 0L;
-        string subPrefix = d.id == "win-temp" ? "wintemp-sub|" : "temp-sub|";
+        string subPrefix = d.wholeDirToTrash ? "model-trash|" : (d.id == "win-temp" ? "wintemp-sub|" : "temp-sub|");
         string filesPrefix = d.id == "win-temp" ? "wintemp-files|" : "temp-files|";
         string rowLabel = d.id == "win-temp" ? "系统临时子目录 · " : "临时子目录 · ";
         if (d.subItemLabel != "") { rowLabel = d.subItemLabel; }
+        string subGroup = d.wholeDirToTrash ? d.group : "临时目录明细";
         bool emittedAny = false;
 
         for (int p = 0; p < d.paths.Count; p = p + 1) {
@@ -705,15 +842,43 @@ public partial class CleanupEngine {
                 if ((a & (PlatformFs.FILE_ATTR_DEVICE | PlatformFs.FILE_ATTR_REPARSE_POINT | PlatformFs.FILE_ATTR_READONLY)) != 0) { continue; }
                 if ((a & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
                     if ((a & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) { continue; }
+                    if (names[i].StartsWith(".") && d.wholeDirToTrash) { continue; }
                     string subPath = dirBase + names[i];
-                    PlatformFs.FastMeasureSubtreeParallel(subPath, cutoff, 2, token, bf);
-                    if (bf[0] > 0L) {
-                        TempSubMeasure m = new TempSubMeasure();
-                        m.name = names[i];
-                        m.path = subPath;
-                        m.size = bf[0];
-                        m.fileCount = (int)(bf[1] > 2000000000L ? 2000000000L : bf[1]);
-                        subList.Add(m);
+                    if (d.wholeDirToTrash && d.expandDepth >= 2) {
+                        List<string> n2 = new List<string>();
+                        List<long> s2 = new List<long>();
+                        List<int> a2 = new List<int>();
+                        List<long> t2 = new List<long>();
+                        PlatformFs.FastListDir(subPath, n2, s2, a2, t2);
+                        string base2 = PlatformPaths.Prefix(subPath);
+                        for (int k = 0; k < n2.Count; k = k + 1) {
+                            if (token != null && token.IsCancellationRequested) { break; }
+                            int ak = a2[k];
+                            if ((ak & PlatformFs.FILE_ATTR_DIRECTORY) == 0) { continue; }
+                            if ((ak & (PlatformFs.FILE_ATTR_DEVICE | PlatformFs.FILE_ATTR_REPARSE_POINT | PlatformFs.FILE_ATTR_READONLY)) != 0) { continue; }
+                            if (n2[k].StartsWith(".")) { continue; }
+                            string modelPath = base2 + n2[k];
+                            PlatformFs.FastMeasureSubtreeParallel(modelPath, cutoff, 2, token, bf);
+                            if (bf[0] > 0L) {
+                                TempSubMeasure m2 = new TempSubMeasure();
+                                m2.name = names[i] + "/" + n2[k];
+                                m2.path = modelPath;
+                                m2.size = bf[0];
+                                m2.fileCount = (int)(bf[1] > 2000000000L ? 2000000000L : bf[1]);
+                                subList.Add(m2);
+                            }
+                        }
+                    } else {
+                        if (!CleanupEngine.MatchNamePrefix(names[i], d.namePrefixFilter)) { continue; }
+                        PlatformFs.FastMeasureSubtreeParallel(subPath, cutoff, 2, token, bf);
+                        if (bf[0] > 0L) {
+                            TempSubMeasure m = new TempSubMeasure();
+                            m.name = names[i];
+                            m.path = subPath;
+                            m.size = bf[0];
+                            m.fileCount = (int)(bf[1] > 2000000000L ? 2000000000L : bf[1]);
+                            subList.Add(m);
+                        }
                     }
                 } else {
                     if (cutoff > 0L && writeTicks[i] > cutoff) { continue; }
@@ -722,7 +887,7 @@ public partial class CleanupEngine {
                 }
             }
 
-            // 按体积降序排序，前 20 大临时子目录独立成行，便于逐项勾选
+            // 按体积降序排序，前 30 大子目录独立成行，便于逐项勾选
             for (int i = 0; i < subList.Count - 1; i = i + 1) {
                 int best = i;
                 for (int j = i + 1; j < subList.Count; j = j + 1) {
@@ -757,22 +922,26 @@ public partial class CleanupEngine {
                 if (onItem != null && (token == null || !token.IsCancellationRequested)) { onItem(fItem); }
             }
 
-            int subLimit = subList.Count < 20 ? subList.Count : 20;
+            int cap = d.wholeDirToTrash ? 40 : 20;
+            int subLimit = subList.Count < cap ? subList.Count : cap;
             for (int i = 0; i < subLimit; i = i + 1) {
                 if (token != null && token.IsCancellationRequested) { break; }
                 TempSubMeasure sub = subList[i];
                 CleanupItem sItem = new CleanupItem();
                 sItem.id = subPrefix + sub.path;
                 sItem.name = rowLabel + sub.name;
-                sItem.group = "临时目录明细";
+                sItem.group = subGroup;
                 sItem.kind = d.kind;
                 sItem.safety = d.safety;
+                sItem.moveToRecycleBin = d.moveToRecycleBin;
                 sItem.minAgeDays = d.minAgeDays;
                 sItem.needAdmin = d.needAdmin;
                 sItem.targetPath = sub.path;
                 sItem.size = sub.size;
                 sItem.fileCount = sub.fileCount;
-                sItem.description = sub.path + "（保留近 " + Convert.ToString(d.minAgeDays) + " 天内活跃文件）";
+                sItem.description = d.wholeDirToTrash
+                    ? (sub.path + "（整目录移入" + PlatformPaths.TrashName() + "，清空前可随时还原）")
+                    : (sub.path + "（保留近 " + Convert.ToString(d.minAgeDays) + " 天内活跃文件）");
                 sItem.paths.Add(sub.path);
                 sItem.defaultChecked = false;
                 sItem.checkedItem = sItem.defaultChecked;
@@ -824,6 +993,42 @@ public partial class CleanupEngine {
         for (int s = 0; s < selectedIds.Count; s = s + 1) {
             string id = selectedIds[s];
             if (id == null || id == "") { continue; }
+
+            if (id.StartsWith("model-trash|")) {
+                int bar = id.IndexOf("|");
+                string target = bar >= 0 ? id.Substring(bar + 1) : "";
+                string matchedRoot = "";
+                int matchedDepth = 0;
+                if (!CleanupEngine.IsSafeModelTrashTargetPath(target, out matchedRoot, out matchedDepth)) {
+                    report.errors.Add("拒绝非白名单模型目录：" + id);
+                    continue;
+                }
+                long[] mbf = new long[2];
+                PlatformFs.FastMeasureSubtree(target, 0L, null, mbf);
+                if (PlatformFs.MoveDirToRecycleBin(target)) {
+                    report.recycledBytes = report.recycledBytes + mbf[0];
+                    int fcnt = (int)(mbf[1] > 2000000000L ? 2000000000L : (mbf[1] > 0L ? mbf[1] : 1L));
+                    report.recycledFiles = report.recycledFiles + fcnt;
+                    if (matchedDepth == 2) {
+                        string normTarget = CleanupEngine.NormalizeWinPath(target);
+                        int lastSep = normTarget.LastIndexOf(PlatformPaths.Separator());
+                        if (lastSep > matchedRoot.Length) {
+                            string parentOrg = normTarget.Substring(0, lastSep);
+                            if (PlatformFs.IsPlainDir(parentOrg)) {
+                                List<string> rf = Directory.GetFileNames(parentOrg);
+                                List<string> rd = Directory.GetDirectories(parentOrg);
+                                if (rf.Count == 0 && rd.Count == 0) {
+                                    try { Directory.Delete(parentOrg); } catch (Exception) { }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    report.skippedFiles = report.skippedFiles + 1;
+                    report.errors.Add("移入" + PlatformPaths.TrashName() + "失败（可能正被程序占用）：" + target);
+                }
+                continue;
+            }
 
             if (id.StartsWith("temp-sub|") || id.StartsWith("wintemp-sub|")) {
                 int bar = id.IndexOf("|");

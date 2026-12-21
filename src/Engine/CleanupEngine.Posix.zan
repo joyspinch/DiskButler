@@ -24,13 +24,13 @@ public partial class CleanupEngine {
         return r;
     }
 
-    // 可展开子目录的规则根目录，直接取自白名单里的可展开规则，避免两处各写一份
+    // 可展开临时/缓存子目录的规则根目录（不含整目录移入回收站的模型目录）
     public static List<string> PosixAllowedTempRoots() {
         List<string> roots = new List<string>();
         List<CleanupRuleDef> defs = new List<CleanupRuleDef>();
         CleanupEngine.BuildPosixWhitelist(defs);
         for (int i = 0; i < defs.Count; i = i + 1) {
-            if (!defs[i].expandSubdirs) { continue; }
+            if (!defs[i].expandSubdirs || defs[i].wholeDirToTrash) { continue; }
             for (int p = 0; p < defs[i].paths.Count; p = p + 1) { roots.Add(defs[i].paths[p]); }
         }
         return roots;
@@ -105,11 +105,13 @@ public partial class CleanupEngine {
         #endif
 
         // 开发工具链缓存与编辑器缓存（两平台路径一致）
-        CleanupRuleDef dev = CleanupEngine.PosixRule("posix-dev-cache", "开发工具链缓存 (npm / pip / Gradle / Cargo…)", "系统缓存", "cache",
+        CleanupRuleDef dev = CleanupEngine.PosixRule("posix-dev-cache", "开发工具链缓存 (npm / uv / pip / Bun / Gradle / Cargo…)", "系统缓存", "cache",
             "各语言包管理器下载的副本与编译缓存，删除后下次构建时按需重新下载。");
         dev.paths.Add(home + "/.npm/_cacache");
+        dev.paths.Add(home + "/.npm/_npx");
         dev.paths.Add(home + "/.cache/pip");
         dev.paths.Add(home + "/.cache/uv");
+        dev.paths.Add(home + "/.bun/install/cache");
         dev.paths.Add(home + "/.yarn/berry/cache");
         dev.paths.Add(home + "/.gradle/caches");
         dev.paths.Add(home + "/.cargo/registry/cache");
@@ -124,6 +126,36 @@ public partial class CleanupEngine {
         ide.paths.Add(codeDir + "/CachedExtensionVSIXs");
         ide.paths.Add(codeDir + "/logs");
         rules.Add(ide);
+
+        // 隐藏本地 AI 大模型专项管理（默认不自动勾选，按具体模型展开，移入废纸篓可随时还原）
+        CleanupRuleDef hfModels = CleanupEngine.PosixRule("posix-ai-models-hf", "隐藏 AI 模型缓存 · HuggingFace (~/.cache/huggingface/hub)", "隐藏目录与 AI 模型", "data",
+            "按具体模型逐项列出隐藏目录中的 HuggingFace 模型权重；勾选处理会整目录移入" + PlatformPaths.TrashName() + "，清空前可还原。");
+        hfModels.safety = SafetyLevel.Caution;
+        hfModels.moveToRecycleBin = true;
+        hfModels.minAgeDays = 0;
+        hfModels.expandSubdirs = true;
+        hfModels.subdirsOnly = true;
+        hfModels.wholeDirToTrash = true;
+        hfModels.expandDepth = 1;
+        hfModels.namePrefixFilter = "models--|datasets--";
+        hfModels.subItemLabel = "HF 模型 · ";
+        hfModels.paths.Add(home + "/.cache/huggingface/hub");
+        rules.Add(hfModels);
+
+        CleanupRuleDef localModels = CleanupEngine.PosixRule("posix-ai-models-local", "隐藏本地大模型 · ModelScope / LM Studio / oMLX", "隐藏目录与 AI 模型", "data",
+            "自动穿透 ~/.cache/modelscope、~/.lmstudio/models、~/.omlx/models 按模型逐项列出；勾选后整目录移入" + PlatformPaths.TrashName() + "。");
+        localModels.safety = SafetyLevel.Caution;
+        localModels.moveToRecycleBin = true;
+        localModels.minAgeDays = 0;
+        localModels.expandSubdirs = true;
+        localModels.subdirsOnly = true;
+        localModels.wholeDirToTrash = true;
+        localModels.expandDepth = 2;
+        localModels.subItemLabel = "本地模型 · ";
+        localModels.paths.Add(home + "/.cache/modelscope/hub/models");
+        localModels.paths.Add(home + "/.lmstudio/models");
+        localModels.paths.Add(home + "/.omlx/models");
+        rules.Add(localModels);
     }
 
     // 系统级占用只报不删：这些区域要么要靠官方命令才能安全收缩，要么普通用户无权读取
