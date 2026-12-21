@@ -113,29 +113,22 @@ public class KnowledgeBase {
 
         // 持久化到 custom_rules.json
         JsonValue arr = JsonValue.NewArray();
-        if (File.Exists(filePath)) {
-            string prev = File.ReadAllText(filePath);
-            JsonValue docPrev = prev != null && prev != "" ? JsonValue.Parse(prev) : null;
-            JsonValue oldArr = docPrev != null ? docPrev.Get("rules") : null;
-            if (oldArr != null && oldArr.items != null) {
-                for (int i = 0; i < oldArr.items.Count; i = i + 1) {
-                    JsonValue it = oldArr.items[i];
-                    if (it != null && KnowledgeBase.SafeStr(it, "needle", "").ToLower() != clean) {
-                        arr.Append(it);
-                    }
-                }
+        JsonValue docPrev = Json.LoadFile<JsonValue>(filePath, JsonValue.NullVal);
+        foreach (JsonValue it in docPrev["rules"]) {
+            if (it.IsObject() && it.Str("needle", "").ToLower() != clean) {
+                arr.Append(it);
             }
         }
         JsonValue item = JsonValue.NewObject();
-        item.PutStr("needle", clean);
-        item.PutStr("category", KnowledgeBase.CategoryKey(cat));
-        item.PutStr("safety", KnowledgeBase.SafetyKey(safety));
-        item.PutStr("friendly", fn);
-        item.PutStr("desc", ds);
+        item["needle"] = clean;
+        item["category"] = KnowledgeBase.CategoryKey(cat);
+        item["safety"] = KnowledgeBase.SafetyKey(safety);
+        item["friendly"] = fn;
+        item["desc"] = ds;
         arr.Append(item);
 
         JsonValue root = JsonValue.NewObject();
-        root.Put("rules", arr);
+        root["rules"] = arr;
         File.WriteAllText(filePath, root.ToJson());
         return true;
     }
@@ -159,28 +152,18 @@ public class KnowledgeBase {
         }
     }
 
-    private static string SafeStr(JsonValue obj, string key, string fallback) {
-        if (obj == null) { return fallback; }
-        string s = obj.Str(key, fallback);
-        return s == null ? fallback : s;
-    }
-
     private static void ParseRulesJson(string text) {
         JsonValue root = JsonValue.Parse(text);
         if (root == null) { return; }
-        JsonValue arr = root.Get("rules");
-        if (arr == null || arr.items == null) { return; }
-        int count = arr.items.Count;
-        for (int i = 0; i < count; i = i + 1) {
-            JsonValue item = arr.items[i];
-            if (item == null) { continue; }
+        foreach (JsonValue item in root["rules"]) {
+            if (!item.IsObject()) { continue; }
             KnowledgeRule r = new KnowledgeRule();
-            r.needle = KnowledgeBase.SafeStr(item, "needle", "").ToLower();
+            r.needle = item.Str("needle", "").ToLower();
             if (r.needle == "") { continue; }
-            r.category = KnowledgeBase.ParseCategory(KnowledgeBase.SafeStr(item, "category", "other"));
-            r.safety = KnowledgeBase.ParseSafety(KnowledgeBase.SafeStr(item, "safety", "keep"));
-            r.friendlyName = KnowledgeBase.SafeStr(item, "friendly", "");
-            r.description = KnowledgeBase.SafeStr(item, "desc", "");
+            r.category = KnowledgeBase.ParseCategory(item.Str("category", "other"));
+            r.safety = KnowledgeBase.ParseSafety(item.Str("safety", "keep"));
+            r.friendlyName = item.Str("friendly", "");
+            r.description = item.Str("desc", "");
             KnowledgeBase.s_rules.Add(r);
         }
     }

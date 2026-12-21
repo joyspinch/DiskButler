@@ -601,14 +601,8 @@ public class DiskScanner {
         return o;
     }
 
-    private static string JStr(JsonValue o, string k, string fb) {
-        if (o == null) { return fb; }
-        string s = o.Str(k, fb);
-        return s == null ? fb : s;
-    }
-
     private static long JLong(JsonValue o, string k) {
-        string s = DiskScanner.JStr(o, k, "0");
+        string s = o != null ? o.Str(k, "0") : "0";
         long val = 0;
         for (int i = 0; i < s.Length; i = i + 1) {
             int ch = s[i] & 255;
@@ -621,8 +615,8 @@ public class DiskScanner {
 
     private static ScanNode JsonToNode(JsonValue o) {
         ScanNode n = new ScanNode();
-        n.name = DiskScanner.JStr(o, "name", "");
-        n.path = DiskScanner.JStr(o, "path", "");
+        n.name = o.Str("name", "");
+        n.path = o.Str("path", "");
         n.size = DiskScanner.JLong(o, "size");
         n.isDir = o.Bool("isDir", false);
         n.isReparse = o.Bool("isReparse", false);
@@ -630,8 +624,8 @@ public class DiskScanner {
         n.fileCount = o.Int("fileCount", 0);
         n.category = (NodeCategory)o.Int("cat", 5);
         n.safety = (SafetyLevel)o.Int("safety", 2);
-        n.friendlyName = DiskScanner.JStr(o, "friendly", "");
-        n.description = DiskScanner.JStr(o, "desc", "");
+        n.friendlyName = o.Str("friendly", "");
+        n.description = o.Str("desc", "");
         JsonValue arr = o.Get("children");
         if (arr != null && arr.items != null) {
             int c = arr.items.Count;

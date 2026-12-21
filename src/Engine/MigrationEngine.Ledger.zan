@@ -215,7 +215,7 @@ public partial class MigrationEngine {
         string marker = PlatformPaths.Combine(dst, ".diskbutler-transfer-state.json");
         if (!PlatformFs.IsPlainFile(marker) || File.GetSize64(marker) > 16384L) { return false; }
         try {
-            return MigrationEngine.JStr(JsonValue.Parse(File.ReadAllText(marker)), "source", "") == src;
+            return Json.LoadFile<JsonValue>(marker, JsonValue.NullVal).Str("source", "") == src;
         } catch (Exception) { return false; }
     }
 
@@ -296,25 +296,18 @@ public partial class MigrationEngine {
 
     private static List<MigrationRecord> LoadLedger() {
         List<MigrationRecord> list = new List<MigrationRecord>();
-        string p = MigrationEngine.LedgerPath();
-        if (!File.Exists(p)) { return list; }
-        string txt = File.ReadAllText(p);
-        if (txt == null || txt == "") { return list; }
-        JsonValue arr = JsonValue.Parse(txt);
-        if (arr == null || arr.items == null) { return list; }
-        int c = arr.items.Count;
-        for (int i = 0; i < c; i = i + 1) {
-            JsonValue o = arr.items[i];
-            if (o == null) { continue; }
+        JsonValue arr = Json.LoadFile<JsonValue>(MigrationEngine.LedgerPath(), JsonValue.NullVal);
+        foreach (JsonValue o in arr) {
+            if (!o.IsObject()) { continue; }
             MigrationRecord r = new MigrationRecord();
-            r.id = MigrationEngine.JStr(o, "id", "");
-            r.name = MigrationEngine.JStr(o, "name", "");
-            r.sourcePath = MigrationEngine.JStr(o, "sourcePath", "");
-            r.targetPath = MigrationEngine.JStr(o, "targetPath", "");
-            r.strategy = MigrationEngine.JStr(o, "strategy", "junction");
-            r.envKey = MigrationEngine.JStr(o, "envKey", "");
-            r.migratedAt = MigrationEngine.JStr(o, "migratedAt", "");
-            string bStr = MigrationEngine.JStr(o, "bytesMoved", "0");
+            r.id = o.Str("id", "");
+            r.name = o.Str("name", "");
+            r.sourcePath = o.Str("sourcePath", "");
+            r.targetPath = o.Str("targetPath", "");
+            r.strategy = o.Str("strategy", "junction");
+            r.envKey = o.Str("envKey", "");
+            r.migratedAt = o.Str("migratedAt", "");
+            string bStr = o.Str("bytesMoved", "0");
             long bv = 0;
             for (int k = 0; k < bStr.Length; k = k + 1) {
                 int ch = bStr[k] & 255;
@@ -331,14 +324,14 @@ public partial class MigrationEngine {
         for (int i = 0; i < list.Count; i = i + 1) {
             MigrationRecord r = list[i];
             JsonValue o = JsonValue.NewObject();
-            o.PutStr("id", r.id);
-            o.PutStr("name", r.name);
-            o.PutStr("sourcePath", r.sourcePath);
-            o.PutStr("targetPath", r.targetPath);
-            o.PutStr("strategy", r.strategy);
-            o.PutStr("envKey", r.envKey);
-            o.PutStr("bytesMoved", Convert.ToString(r.bytesMoved));
-            o.PutStr("migratedAt", r.migratedAt);
+            o["id"] = r.id;
+            o["name"] = r.name;
+            o["sourcePath"] = r.sourcePath;
+            o["targetPath"] = r.targetPath;
+            o["strategy"] = r.strategy;
+            o["envKey"] = r.envKey;
+            o["bytesMoved"] = Convert.ToString(r.bytesMoved);
+            o["migratedAt"] = r.migratedAt;
             arr.Append(o);
         }
         string path = MigrationEngine.LedgerPath();
@@ -373,9 +366,5 @@ public partial class MigrationEngine {
         MigrationEngine.SaveLedger(kept);
     }
 
-    private static string JStr(JsonValue o, string k, string fb) {
-        if (o == null) { return fb; }
-        string s = o.Str(k, fb);
-        return s == null ? fb : s;
-    }
+
 }
