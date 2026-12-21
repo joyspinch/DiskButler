@@ -165,7 +165,7 @@ public partial class CleanupEngine {
         }
 
         // 第二、三段：仅对同大小 >=2 个文件的桶做首尾指纹与全量哈希
-        foreach (string skey in bySize.Keys) {
+        foreach (string skey in bySize) {
             if (token != null && token.IsCancellationRequested) { break; }
             List<int> bucket = bySize[skey];
             if (bucket.Count < 2) { continue; }
@@ -183,7 +183,7 @@ public partial class CleanupEngine {
                 pb.Add(idx);
             }
 
-            foreach (string pkey in byPartial.Keys) {
+            foreach (string pkey in byPartial) {
                 List<int> pbucket = byPartial[pkey];
                 if (pbucket.Count < 2) { continue; }
 
