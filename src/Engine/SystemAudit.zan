@@ -31,13 +31,13 @@ public partial class SystemAudit {
 
         string appData = Interop.EnvVar("APPDATA");
         if (appData != null && appData != "") {
-            SystemAudit.CollectStartupFolder(items, appData + "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+            SystemAudit.CollectStartupFolder(items, Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(appData, "Microsoft"), "Windows"), "Start Menu"), "Programs"), "Startup"),
                 "user_folder", Registry.Hkcu(),
                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder", true);
         }
         string progData = Interop.EnvVar("ProgramData");
         if (progData != null && progData != "") {
-            SystemAudit.CollectStartupFolder(items, progData + "\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp",
+            SystemAudit.CollectStartupFolder(items, Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(progData, "Microsoft"), "Windows"), "Start Menu"), "Programs"), "StartUp"),
                 "common_folder", Registry.Hklm(),
                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder", Privileges.IsAdmin());
         }
@@ -199,7 +199,7 @@ public partial class SystemAudit {
                 StartupAuditItem item = new StartupAuditItem();
                 item.id = kind + "|" + fn;
                 item.name = fn;
-                item.command = folderPath + "\\" + fn;
+                item.command = Path.Combine(folderPath, fn);
                 item.sourceKind = kind;
                 item.impact = "启动目录";
                 item.enabled = SystemAudit.IsApprovedEnabled(appVals, fn);
@@ -334,9 +334,9 @@ public partial class SystemAudit {
 
         if (kind == "user_folder" || kind == "common_folder") {
             string baseDir = kind == "user_folder"
-                ? (Interop.EnvVar("APPDATA") + "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup")
-                : (Interop.EnvVar("ProgramData") + "\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp");
-            string fullPath = baseDir + "\\" + name;
+                ? (Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(Interop.EnvVar("APPDATA"), "Microsoft"), "Windows"), "Start Menu"), "Programs"), "Startup"))
+                : (Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(Interop.EnvVar("ProgramData"), "Microsoft"), "Windows"), "Start Menu"), "Programs"), "StartUp"));
+            string fullPath = Path.Combine(baseDir, name);
             if (!File.Exists(fullPath)) {
                 message = "启动快捷方式已不存在";
                 return false;
@@ -368,7 +368,7 @@ public partial class SystemAudit {
             string logPath = PlatformPaths.Combine(dir, "startup_backup.log");
             string line = Convert.ToString(DateTime.GetCurrentUnixMilliseconds()) + " | " + kind + " | " + name + " | " + command + "\n";
             File.AppendAllText(logPath, line);
-        } catch (Exception) { }
+        } catch (Exception _ex) { Console.ErrorWriteLine("[DiskButler] non-fatal: " + _ex.Message); }
     }
 
     // 获取合并分组后的内存 Top 20 进程

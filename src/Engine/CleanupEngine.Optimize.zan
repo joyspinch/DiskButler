@@ -170,7 +170,7 @@ public class CachePlan {
         string baseDir = Interop.EnvVar("LOCALAPPDATA");
         if (!PlatformFs.PlainPath(baseDir)) { group.skipped = 1; return; }
         if (source == 3) {
-            InspectFolder(source, baseDir + "\\Microsoft\\Windows\\Explorer", "explorer", token);
+            InspectFolder(source, Path.Combine(Path.Combine(Path.Combine(baseDir, "Microsoft"), "Windows"), "Explorer"), "explorer", token);
             return;
         }
         string[] locations = new string[] { "\\Google\\Chrome\\User Data", "\\Microsoft\\Edge\\User Data", "\\Mozilla\\Firefox\\Profiles" };

@@ -26,15 +26,15 @@ public partial class CleanupEngine {
         // 2. Windows\Temp 与 SoftwareDistribution\Download
         string winDir = Interop.EnvVar("WINDIR");
         if (winDir == null || winDir == "") { winDir = "C:\\Windows"; }
-        st.winTempBytes = CleanupEngine.QuickDirSize(winDir + "\\Temp");
-        st.updateCacheBytes = CleanupEngine.QuickDirSize(winDir + "\\SoftwareDistribution\\Download");
+        st.winTempBytes = CleanupEngine.QuickDirSize(Path.Combine(winDir, "Temp"));
+        st.updateCacheBytes = CleanupEngine.QuickDirSize(Path.Combine(Path.Combine(winDir, "SoftwareDistribution"), "Download"));
         st.updatePending = CleanupEngine.CheckUpdatePending();
 
         // 3. WSL2 / Docker .vhdx 虚拟磁盘检查
         string local = Interop.EnvVar("LOCALAPPDATA");
         if (local != null && local != "") {
-            CleanupEngine.ScanVhdxIn(local + "\\Docker", st);
-            CleanupEngine.ScanVhdxIn(local + "\\Packages", st);
+            CleanupEngine.ScanVhdxIn(Path.Combine(local, "Docker"), st);
+            CleanupEngine.ScanVhdxIn(Path.Combine(local, "Packages"), st);
         }
 
         // 4. 旧版显卡/外设驱动枚举（pnputil /enum-drivers）
@@ -118,7 +118,7 @@ public partial class CleanupEngine {
     // 运行 DISM WinSxS 只读分析（提权执行并将输出写到临时日志；仅 Windows）
     public static string RunDismAnalyze() {
         #if WINDOWS
-        string logPath = DiskScanner.AppDataDir() + "\\dism-analyze.log";
+        string logPath = Path.Combine(DiskScanner.AppDataDir(), "dism-analyze.log");
         if (File.Exists(logPath)) { File.Delete(logPath); }
         string cmd = "/Online /Cleanup-Image /AnalyzeComponentStore /LogPath:\"" + logPath + "\"";
         int rc = Privileges.RunAsWait("Dism.exe", cmd);

@@ -259,7 +259,7 @@ public partial class MigrationEngine {
         j.PutInt("totalFiles", totalFiles);
         string marker = PlatformPaths.Combine(dst, ".diskbutler-transfer-state.json");
         if (!PlatformFs.PlainPath(marker) || PlatformFs.GetFileAttrs(marker) != -1) { return; }
-        try { File.WriteAllText(marker, j.ToJson()); } catch (Exception) { }
+        try { File.WriteAllText(marker, j.ToJson()); } catch (Exception _ex) { Console.ErrorWriteLine("[DiskButler] non-fatal: " + _ex.Message); }
     }
 
     private static bool ClearResumeMarker(string dst, string src) {

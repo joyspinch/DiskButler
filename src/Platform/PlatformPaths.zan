@@ -119,7 +119,7 @@ public class PlatformPaths {
         #if WINDOWS
         string local = Interop.EnvVar("LOCALAPPDATA");
         if (local == null || local == "") { local = Environment.ExeDir(); }
-        string dir = local + "\\DiskButler";
+        string dir = Path.Combine(local, "DiskButler");
         #elif MACOS
         string dir = PlatformPaths.HomeDir() + "/Library/Application Support/DiskButler";
         #else

@@ -230,8 +230,8 @@ public partial class CleanupEngine {
         string local = CleanupEngine.NormalizeWinPath(Interop.EnvVar("LOCALAPPDATA"));
         string winDir = CleanupEngine.NormalizeWinPath(Interop.EnvVar("WINDIR"));
         if (winDir == "") { winDir = "C:\\Windows"; }
-        if (local != "") { roots.Add(local + "\\Temp"); }
-        roots.Add(winDir + "\\Temp");
+        if (local != "") { roots.Add(Path.Combine(local, "Temp")); }
+        roots.Add(Path.Combine(winDir, "Temp"));
         roots.Add("C:\\Temp");
 
         return roots;
@@ -304,7 +304,7 @@ public partial class CleanupEngine {
         userTemp.minAgeDays = 1;
         userTemp.expandSubdirs = true;
         userTemp.description = "保留近 24 小时内仍在使用的临时文件，自动拆解列出各应用临时子目录与散落残留。";
-        if (local != "") { userTemp.paths.Add(local + "\\Temp"); }
+        if (local != "") { userTemp.paths.Add(Path.Combine(local, "Temp")); }
         rules.Add(userTemp);
 
         // 2. 系统临时目录（Windows\Temp & C:\Temp）
@@ -318,7 +318,7 @@ public partial class CleanupEngine {
         winTemp.needAdmin = true;
         winTemp.expandSubdirs = true;
         winTemp.description = "Windows 安装器、服务与系统进程遗留的临时目录；部分系统文件夹需要管理员权限。";
-        winTemp.paths.Add(winDir + "\\Temp");
+        winTemp.paths.Add(Path.Combine(winDir, "Temp"));
         winTemp.paths.Add("C:\\Temp");
         rules.Add(winTemp);
 
@@ -332,7 +332,7 @@ public partial class CleanupEngine {
         winUpdate.minAgeDays = 3;
         winUpdate.needAdmin = true;
         winUpdate.description = "已下载完成的系统补丁安装包缓存，清理不影响已安装更新（删除系统级文件需管理员）。";
-        winUpdate.paths.Add(winDir + "\\SoftwareDistribution\\Download");
+        winUpdate.paths.Add(Path.Combine(Path.Combine(winDir, "SoftwareDistribution"), "Download"));
         rules.Add(winUpdate);
 
         // 4. 传递优化缓存 (Delivery Optimization)
@@ -345,7 +345,7 @@ public partial class CleanupEngine {
         deliveryOpt.minAgeDays = 3;
         deliveryOpt.needAdmin = true;
         deliveryOpt.description = "Windows 更新与商店 P2P 分发缓存，可安全清除释放空间。";
-        deliveryOpt.paths.Add(winDir + "\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache");
+        deliveryOpt.paths.Add(Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(winDir, "ServiceProfiles"), "NetworkService"), "AppData"), "Local"), "Microsoft"), "Windows"), "DeliveryOptimization"), "Cache"));
         rules.Add(deliveryOpt);
 
         // 5. 系统安装/诊断日志与蓝屏小转储
@@ -358,9 +358,9 @@ public partial class CleanupEngine {
         winLogs.minAgeDays = 7;
         winLogs.needAdmin = true;
         winLogs.description = "清理 7 天以上的 Windows Update / CBS / Panther 安装日志与蓝屏转储文件。";
-        winLogs.paths.Add(winDir + "\\Logs");
-        winLogs.paths.Add(winDir + "\\Panther\\UnattendGC");
-        winLogs.paths.Add(winDir + "\\Minidump");
+        winLogs.paths.Add(Path.Combine(winDir, "Logs"));
+        winLogs.paths.Add(Path.Combine(Path.Combine(winDir, "Panther"), "UnattendGC"));
+        winLogs.paths.Add(Path.Combine(winDir, "Minidump"));
         rules.Add(winLogs);
 
         // 6. 崩溃转储（用户态）
@@ -371,7 +371,7 @@ public partial class CleanupEngine {
         dumps.kind = "junk";
         dumps.safety = SafetyLevel.Safe;
         dumps.description = "应用程序崩溃产生的诊断 dump 文件，普通用户无需保留。";
-        if (local != "") { dumps.paths.Add(local + "\\CrashDumps"); }
+        if (local != "") { dumps.paths.Add(Path.Combine(local, "CrashDumps")); }
         rules.Add(dumps);
 
         // 7. Windows 错误报告
@@ -382,7 +382,7 @@ public partial class CleanupEngine {
         wer.kind = "junk";
         wer.safety = SafetyLevel.Safe;
         wer.description = "系统崩溃或未响应生成的报告归档与队列缓存。";
-        if (local != "") { wer.paths.Add(local + "\\Microsoft\\Windows\\WER"); }
+        if (local != "") { wer.paths.Add(Path.Combine(Path.Combine(Path.Combine(local, "Microsoft"), "Windows"), "WER")); }
         wer.paths.Add("C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportArchive");
         wer.paths.Add("C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportQueue");
         rules.Add(wer);
@@ -396,7 +396,7 @@ public partial class CleanupEngine {
         inet.safety = SafetyLevel.Safe;
         inet.minAgeDays = 1;
         inet.description = "系统内置组件与 WebView 产生的临时网络缓存。";
-        if (local != "") { inet.paths.Add(local + "\\Microsoft\\Windows\\INetCache"); }
+        if (local != "") { inet.paths.Add(Path.Combine(Path.Combine(Path.Combine(local, "Microsoft"), "Windows"), "INetCache")); }
         rules.Add(inet);
 
         // 9. 资源管理器缩略图与图标缓存（严格只清 thumbcache_ / iconcache_，绝不碰 NotifyIcon）
@@ -409,7 +409,7 @@ public partial class CleanupEngine {
         thumbCache.minAgeDays = 7;
         thumbCache.namePrefixFilter = "thumbcache_|iconcache_";
         thumbCache.description = "仅清理 Explorer 下 7 天前的 thumbcache/iconcache 数据库，首次打开文件夹会自动重建。";
-        if (local != "") { thumbCache.paths.Add(local + "\\Microsoft\\Windows\\Explorer"); }
+        if (local != "") { thumbCache.paths.Add(Path.Combine(Path.Combine(Path.Combine(local, "Microsoft"), "Windows"), "Explorer")); }
         rules.Add(thumbCache);
 
         // 10. 显卡与 DirectX 着色器缓存
@@ -422,12 +422,12 @@ public partial class CleanupEngine {
         gpuCache.minAgeDays = 3;
         gpuCache.description = "游戏和图形软件编译的着色器临时缓存，清理后按需自动重建。";
         if (local != "") {
-            gpuCache.paths.Add(local + "\\D3DSCache");
-            gpuCache.paths.Add(local + "\\NVIDIA\\DXCache");
-            gpuCache.paths.Add(local + "\\NVIDIA\\GLCache");
-            gpuCache.paths.Add(local + "\\AMD\\DxCache");
-            gpuCache.paths.Add(local + "\\Intel\\ShaderCache");
-            gpuCache.paths.Add(local + "\\Microsoft\\DirectX Shader Cache");
+            gpuCache.paths.Add(Path.Combine(local, "D3DSCache"));
+            gpuCache.paths.Add(Path.Combine(Path.Combine(local, "NVIDIA"), "DXCache"));
+            gpuCache.paths.Add(Path.Combine(Path.Combine(local, "NVIDIA"), "GLCache"));
+            gpuCache.paths.Add(Path.Combine(Path.Combine(local, "AMD"), "DxCache"));
+            gpuCache.paths.Add(Path.Combine(Path.Combine(local, "Intel"), "ShaderCache"));
+            gpuCache.paths.Add(Path.Combine(Path.Combine(local, "Microsoft"), "DirectX Shader Cache"));
         }
         rules.Add(gpuCache);
 
@@ -440,7 +440,7 @@ public partial class CleanupEngine {
         chromeCache.safety = SafetyLevel.Safe;
         chromeCache.description = "扫描全部 Chrome 用户配置下的 Cache / Code Cache / GPUCache，保留书签、密码与登录态。";
         if (local != "") {
-            CleanupEngine.AddBrowserProfileCaches(chromeCache.paths, local + "\\Google\\Chrome\\User Data");
+            CleanupEngine.AddBrowserProfileCaches(chromeCache.paths, Path.Combine(Path.Combine(Path.Combine(local, "Google"), "Chrome"), "User Data"));
         }
         rules.Add(chromeCache);
 
@@ -453,7 +453,7 @@ public partial class CleanupEngine {
         edgeCache.safety = SafetyLevel.Safe;
         edgeCache.description = "扫描全部 Edge 用户配置下的 Cache / Code Cache / GPUCache，保留书签、密码与登录态。";
         if (local != "") {
-            CleanupEngine.AddBrowserProfileCaches(edgeCache.paths, local + "\\Microsoft\\Edge\\User Data");
+            CleanupEngine.AddBrowserProfileCaches(edgeCache.paths, Path.Combine(Path.Combine(Path.Combine(local, "Microsoft"), "Edge"), "User Data"));
         }
         rules.Add(edgeCache);
 
@@ -466,7 +466,7 @@ public partial class CleanupEngine {
         ffCache.safety = SafetyLevel.Safe;
         ffCache.description = "仅清理 Firefox 各配置下的 cache2 静态缓存，保留书签与扩展数据。";
         if (local != "") {
-            CleanupEngine.AddFirefoxCaches(ffCache.paths, local + "\\Mozilla\\Firefox\\Profiles");
+            CleanupEngine.AddFirefoxCaches(ffCache.paths, Path.Combine(Path.Combine(Path.Combine(local, "Mozilla"), "Firefox"), "Profiles"));
         }
         rules.Add(ffCache);
 
@@ -479,7 +479,7 @@ public partial class CleanupEngine {
         sqTemp.safety = SafetyLevel.Safe;
         sqTemp.minAgeDays = 1;
         sqTemp.description = "Electron / 桌面客户端自动更新遗留的安装包缓存。";
-        if (local != "") { sqTemp.paths.Add(local + "\\SquirrelTemp"); }
+        if (local != "") { sqTemp.paths.Add(Path.Combine(local, "SquirrelTemp")); }
         rules.Add(sqTemp);
 
         // 15. 开发包管理器缓存（cache）
@@ -492,16 +492,16 @@ public partial class CleanupEngine {
         devCache.minAgeDays = 7;
         devCache.description = "清理 7 天以上未访问的包下载缓存，不影响已安装项目；整仓长期省空间建议用「空间搬家」。";
         if (local != "") {
-            devCache.paths.Add(local + "\\npm-cache");
-            devCache.paths.Add(local + "\\npm\\_cacache");
-            devCache.paths.Add(local + "\\pip\\cache");
-            devCache.paths.Add(local + "\\uv\\cache");
-            devCache.paths.Add(local + "\\Yarn\\Cache");
+            devCache.paths.Add(Path.Combine(local, "npm-cache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(local, "npm"), "_cacache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(local, "pip"), "cache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(local, "uv"), "cache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(local, "Yarn"), "Cache"));
         }
         if (userProf != "") {
-            devCache.paths.Add(userProf + "\\.nuget\\packages");
-            devCache.paths.Add(userProf + "\\.cargo\\registry\\cache");
-            devCache.paths.Add(userProf + "\\.gradle\\caches");
+            devCache.paths.Add(Path.Combine(Path.Combine(userProf, ".nuget"), "packages"));
+            devCache.paths.Add(Path.Combine(Path.Combine(Path.Combine(userProf, ".cargo"), "registry"), "cache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(userProf, ".gradle"), "caches"));
         }
         rules.Add(devCache);
 
@@ -515,13 +515,13 @@ public partial class CleanupEngine {
         ideCache.minAgeDays = 7;
         ideCache.description = "清理 7 天以上的编辑器界面缓存、已安装扩展包压缩缓存及旧日志，保留代码与配置。";
         if (roaming != "") {
-            ideCache.paths.Add(roaming + "\\Code\\Cache");
-            ideCache.paths.Add(roaming + "\\Code\\CachedData");
-            ideCache.paths.Add(roaming + "\\Code\\CachedExtensionVSIXs");
-            ideCache.paths.Add(roaming + "\\Code\\logs");
+            ideCache.paths.Add(Path.Combine(Path.Combine(roaming, "Code"), "Cache"));
+            ideCache.paths.Add(Path.Combine(Path.Combine(roaming, "Code"), "CachedData"));
+            ideCache.paths.Add(Path.Combine(Path.Combine(roaming, "Code"), "CachedExtensionVSIXs"));
+            ideCache.paths.Add(Path.Combine(Path.Combine(roaming, "Code"), "logs"));
         }
         if (local != "") {
-            CleanupEngine.AddJetBrainsCaches(ideCache.paths, local + "\\JetBrains");
+            CleanupEngine.AddJetBrainsCaches(ideCache.paths, Path.Combine(local, "JetBrains"));
         }
         rules.Add(ideCache);
 
@@ -536,12 +536,12 @@ public partial class CleanupEngine {
         mediaCache.minAgeDays = 3;
         mediaCache.description = "仅清理影音临时缓存与客户端诊断日志，绝不触碰聊天记录/图片；支持先移入回收站缓冲。";
         if (local != "") {
-            mediaCache.paths.Add(local + "\\Netease\\CloudMusic\\Cache");
-            mediaCache.paths.Add(local + "\\bilibili\\Cache");
+            mediaCache.paths.Add(Path.Combine(Path.Combine(Path.Combine(local, "Netease"), "CloudMusic"), "Cache"));
+            mediaCache.paths.Add(Path.Combine(Path.Combine(local, "bilibili"), "Cache"));
         }
         if (roaming != "") {
-            mediaCache.paths.Add(roaming + "\\Tencent\\Logs");
-            mediaCache.paths.Add(roaming + "\\WeChat\\log");
+            mediaCache.paths.Add(Path.Combine(Path.Combine(roaming, "Tencent"), "Logs"));
+            mediaCache.paths.Add(Path.Combine(Path.Combine(roaming, "WeChat"), "log"));
         }
         rules.Add(mediaCache);
 
@@ -561,7 +561,7 @@ public partial class CleanupEngine {
             winHf.namePrefixFilter = "models--|datasets--";
             winHf.subItemLabel = "HF 模型 · ";
             winHf.description = "按具体模型逐项列出 HuggingFace 权重，勾选后整目录移入回收站。";
-            winHf.paths.Add(userProf + "\\.cache\\huggingface\\hub");
+            winHf.paths.Add(Path.Combine(Path.Combine(Path.Combine(userProf, ".cache"), "huggingface"), "hub"));
             rules.Add(winHf);
 
             CleanupRuleDef winLocalModels = new CleanupRuleDef();
@@ -578,8 +578,8 @@ public partial class CleanupEngine {
             winLocalModels.expandDepth = 2;
             winLocalModels.subItemLabel = "本地模型 · ";
             winLocalModels.description = "自动展开 ModelScope 与 LM Studio 本地模型目录，勾选后整目录移入回收站。";
-            winLocalModels.paths.Add(userProf + "\\.cache\\modelscope\\hub\\models");
-            winLocalModels.paths.Add(userProf + "\\.lmstudio\\models");
+            winLocalModels.paths.Add(Path.Combine(Path.Combine(Path.Combine(Path.Combine(userProf, ".cache"), "modelscope"), "hub"), "models"));
+            winLocalModels.paths.Add(Path.Combine(Path.Combine(userProf, ".lmstudio"), "models"));
             rules.Add(winLocalModels);
         }
         #else
@@ -1018,7 +1018,7 @@ public partial class CleanupEngine {
                                 List<string> rf = Directory.GetFileNames(parentOrg);
                                 List<string> rd = Directory.GetDirectories(parentOrg);
                                 if (rf.Count == 0 && rd.Count == 0) {
-                                    try { Directory.Delete(parentOrg); } catch (Exception) { }
+                                    try { Directory.Delete(parentOrg); } catch (Exception _ex) { Console.ErrorWriteLine("[DiskButler] non-fatal: " + _ex.Message); }
                                 }
                             }
                         }
@@ -1044,7 +1044,7 @@ public partial class CleanupEngine {
                 List<string> remF = Directory.GetFileNames(target);
                 List<string> remD = Directory.GetDirectories(target);
                 if (remF.Count == 0 && remD.Count == 0) {
-                    try { Directory.Delete(target); } catch (Exception) { }
+                    try { Directory.Delete(target); } catch (Exception _ex) { Console.ErrorWriteLine("[DiskButler] non-fatal: " + _ex.Message); }
                 }
                 continue;
             }
@@ -1151,7 +1151,7 @@ public partial class CleanupEngine {
                     List<string> remFiles = Directory.GetFileNames(full);
                     List<string> remDirs = Directory.GetDirectories(full);
                     if (remFiles.Count == 0 && remDirs.Count == 0) {
-                        try { Directory.Delete(full); } catch (Exception) { }
+                        try { Directory.Delete(full); } catch (Exception _ex) { Console.ErrorWriteLine("[DiskButler] non-fatal: " + _ex.Message); }
                     }
                 }
             } else {

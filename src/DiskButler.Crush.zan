@@ -74,7 +74,7 @@ partial class DiskButler {
                     try {
                         byte[] wav = File.ReadAllBytes("assets/crush/hit.wav");
                         if (wav != null && wav.Length > 44) { CrushAudio.PlaySound(wav, (nint)0, 6); }
-                    } catch (Exception) { }
+                    } catch (Exception _ex) { Console.ErrorWriteLine("[DiskButler] non-fatal: " + _ex.Message); }
                 });
             }
             #endif
