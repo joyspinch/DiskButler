@@ -1,0 +1,55 @@
+using System;
+using System.IO;
+using Zan.Diagnostics;
+using DiskButler.Platform;
+
+namespace DiskButler.Engine;
+
+// DiskButler 崩溃守护、异常堆栈采样与偏好/迁移账本自动脱敏诊断包服务。
+public static class ButlerDiagnostics {
+    public const string ProductName = "DiskButler";
+    public const string ProductVersion = "1.0.0";
+
+    public static CrashBootStatus Bootstrap(string? customDataDir = null) {
+        string dir = (customDataDir != null && customDataDir.Length > 0)
+            ? customDataDir
+            : DiskScanner.AppDataDir();
+        CrashBootStatus status = CrashGuard.Install(
+            ButlerDiagnostics.ProductName,
+            ButlerDiagnostics.ProductVersion,
+            dir);
+        CrashGuard.RegisterConfigFile(PlatformPaths.Combine(dir, "ui_prefs.json"));
+        CrashGuard.RegisterConfigFile(PlatformPaths.Combine(dir, "migration_ledger.json"));
+        CrashGuard.RegisterLogFile(PlatformPaths.Combine(dir, "diskbutler.log"));
+        CrashGuard.RecordBreadcrumb("boot", "DiskButler diagnostics initialized");
+        return status;
+    }
+
+    public static bool TryHandleCli(out int exitCode) {
+        return CrashGuard.TryHandleCli(out exitCode);
+    }
+
+    public static bool TryHandleCliArgs(string[]? args, out int exitCode) {
+        return CrashGuard.TryHandleCliArgs(args, out exitCode);
+    }
+
+    public static bool ExportDiagnostics(string outPath, out string err) {
+        return CrashGuard.ExportDiagnostics(outPath, out err);
+    }
+
+    public static void RecordBreadcrumb(string category, string detail) {
+        CrashGuard.RecordBreadcrumb(category, detail);
+    }
+
+    public static string RecordException(string stage, Exception? ex, bool unhandled = true) {
+        return CrashGuard.RecordException(stage, ex, unhandled ? "unhandled" : "handled");
+    }
+
+    public static void MarkHealthy() {
+        CrashGuard.MarkHealthy();
+    }
+
+    public static void Shutdown() {
+        CrashGuard.Shutdown();
+    }
+}

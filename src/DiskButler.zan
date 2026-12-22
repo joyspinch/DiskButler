@@ -25,21 +25,37 @@ using DiskButler.Engine;
 // - 全部事件闭包均用 WeakReference<DiskButler> 弱引用持有，杜绝 ARC 循环引用。
 partial class DiskButler : Form {
     static void Main() {
+        ButlerDiagnostics.Bootstrap();
+        int diagCode = 0;
+        if (ButlerDiagnostics.TryHandleCli(out diagCode)) {
+            ButlerDiagnostics.Shutdown();
+            if (diagCode != 0) { Environment.Exit(diagCode); }
+            return;
+        }
         #if LINUX
         // 精简桌面环境可能没有中文字体。仅为本应用注册随包字体。
         Zan.Gui.Graphics.Font.SystemFontCatalog.AddFontDirectory(PlatformPaths.Combine(Environment.ExeDir(), "fonts"));
         #endif
         if (Environment.GetEnvironmentVariable("DISKBUTLER_OFFSCREEN_SMOKE") == "1") {
-            Environment.Exit(DiskButler.RunOffscreenSmokeTest());
+            int smokeCode = DiskButler.RunOffscreenSmokeTest();
+            ButlerDiagnostics.Shutdown();
+            Environment.Exit(smokeCode);
             return;
         }
         Html.Install();
         DiskButler win = new DiskButler();
         WeakReference<DiskButler> self = new WeakReference<DiskButler>(win);
-        win.ShowWith(DiskButler.CreateControl, (ModelBinder b) => {
-            DiskButler w = self.Target;
-            if (w != null) { w.RegisterHandlers(b); }
-        });
+        try {
+            win.ShowWith(DiskButler.CreateControl, (ModelBinder b) => {
+                DiskButler w = self.Target;
+                if (w != null) { w.RegisterHandlers(b); }
+            });
+        } catch (Exception ex) {
+            ButlerDiagnostics.RecordException("main_window", ex, true);
+            throw ex;
+        } finally {
+            ButlerDiagnostics.Shutdown();
+        }
     }
 
     static int RunOffscreenSmokeTest() {
@@ -504,6 +520,7 @@ partial class DiskButler : Form {
         globalStatus = "本地运行 · 先扫描再选择。不会自动清空" + PlatformPaths.TrashName() + "或搬动文件。";
         WireTreemapClick();
         TryLoadCachedDrive(selectedTargetPath);
+        ButlerDiagnostics.MarkHealthy();
     }
 
     void InitTeachSelects() {

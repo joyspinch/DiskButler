@@ -111,6 +111,53 @@ class SafetyTests {
             if (File.Exists(clash)) { File.Delete(clash); }
             if (Directory.Exists(dst) && Directory.GetPaths(dst).Count == 0) { Directory.Delete(dst); }
         }
+
+        // ButlerDiagnostics: CrashGuard stack sampling + ui_prefs.json / migration_ledger.json PII redaction + CLI --export-diagnostics
+        string diagWork = PlatformPaths.Combine(Directory.GetCurrentDirectory(), "_scratch_butler_diag_" + run);
+        Directory.CreateDirectoryRecursive(diagWork);
+        try {
+            File.WriteAllText(PlatformPaths.Combine(diagWork, "ui_prefs.json"),
+                "{\"skinName\":\"obsidian\",\"lastFolder\":\"/Users/ButlerOwnerPrivate/Documents/Tax2026\",\"apiToken\":\"ButlerTok401\"}");
+            File.WriteAllText(PlatformPaths.Combine(diagWork, "migration_ledger.json"),
+                "{\"items\":[{\"src\":\"C:\\\\Users\\\\ButlerOwnerPrivate\\\\WeChat Files\",\"dst\":\"D:\\\\WeChat\"}]}");
+            File.WriteAllText(PlatformPaths.Combine(diagWork, "diskbutler.log"),
+                "2026-12-22 scan root=/Users/ButlerOwnerPrivate/Movies token=ButlerLogTok402\n");
+            string blockedDb = PlatformPaths.Combine(diagWork, "scan_cache.sqlite");
+            File.WriteAllText(blockedDb, "BUTLER_RAW_SQLITE_403");
+
+            ButlerDiagnostics.Bootstrap(diagWork);
+            Zan.Diagnostics.CrashGuard.RegisterConfigFile(blockedDb);
+            string btCrash = ButlerDiagnostics.RecordException("treemap_scan", new Exception("IO error /Users/ButlerOwnerPrivate/Vault Bearer sk-ButlerKey404"), true);
+            SafetyTests.Check(btCrash.Length > 0 && File.Exists(btCrash), "DiskButler crash report written");
+            string btCrashJson = File.ReadAllText(btCrash);
+            SafetyTests.Check(btCrashJson.IndexOf("0x") >= 0 && btCrashJson.IndexOf("ButlerKey404") < 0 && btCrashJson.IndexOf("ButlerOwnerPrivate") < 0,
+                "DiskButler stack sampled & PII/token redacted");
+
+            string btDiagJson = PlatformPaths.Combine(diagWork, "butler_diag.json");
+            string btErr = "";
+            SafetyTests.Check(ButlerDiagnostics.ExportDiagnostics(btDiagJson, out btErr), "DiskButler export JSON diagnostic bundle: " + btErr);
+            string btBundle = File.ReadAllText(btDiagJson);
+            SafetyTests.Check(btBundle.IndexOf("obsidian") >= 0, "DiskButler non-sensitive skinName preserved");
+            SafetyTests.Check(btBundle.IndexOf("ButlerOwnerPrivate") < 0
+                && btBundle.IndexOf("ButlerTok401") < 0
+                && btBundle.IndexOf("ButlerLogTok402") < 0
+                && btBundle.IndexOf("BUTLER_RAW_SQLITE_403") < 0,
+                "DiskButler diagnostic bundle scrubs user paths/tokens & excludes sqlite");
+
+            string btDiagZip = PlatformPaths.Combine(diagWork, "butler_diag.zip");
+            string[] btArgs = new string[2];
+            btArgs[0] = "--export-diagnostics";
+            btArgs[1] = btDiagZip;
+            int btCode = 99;
+            SafetyTests.Check(ButlerDiagnostics.TryHandleCliArgs(btArgs, out btCode) && btCode == 0 && File.Exists(btDiagZip),
+                "DiskButler CLI --export-diagnostics .zip");
+            ButlerDiagnostics.MarkHealthy();
+            ButlerDiagnostics.Shutdown();
+        } finally {
+            ButlerDiagnostics.Shutdown();
+            try { if (Directory.Exists(diagWork)) { Directory.DeleteRecursive(diagWork); } } catch (Exception) { }
+        }
+
         Console.WriteLine("FAILURES " + Convert.ToString(SafetyTests.failures));
         if (SafetyTests.failures == 0 && PlatformFs.PlainPath(root) && root == PlatformPaths.Combine(Path.GetTempPath(), run)) { Directory.DeleteRecursive(root); }
         Environment.Exit(SafetyTests.failures);
