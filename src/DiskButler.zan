@@ -490,6 +490,8 @@ partial class DiskButler : Form {
         try { LoadUiPrefs(); } catch (Exception) { globalStatus = "无法读取偏好，已使用默认设置。"; }
         App app = form.GetApp();
         if (app != null) {
+            form.SetMinSize(960, 620);
+            app.EnableWindowStatePersistence("DiskButler");
             if (app.SkinIndexOf(activeSkinName) < 0) { activeSkinName = "obsidian"; }
             app.ApplySkinName(activeSkinName);
             WeakReference<DiskButler> self = new WeakReference<DiskButler>(this);
