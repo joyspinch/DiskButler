@@ -427,6 +427,7 @@ public partial class PlatformFs {
         List<string> stack = new List<string>();
         stack.Add(startDir);
         nint findData = NativeMemory.Alloc(592);
+        if (findData == 0) { return; }
         long totalBytes = 0L;
         long totalFiles = 0L;
         try {
@@ -444,8 +445,14 @@ public partial class PlatformFs {
                     pattern = "\\\\?\\" + pattern;
                 }
                 nint wPat = Wide.Of(pattern);
-                nint hFind = PlatformFs.WinFindFirstFileExW(wPat, 1, findData, 0, 0, 2);
-                Wide.Free(wPat);
+                nint hFind = -1;
+                try {
+                    if (wPat != 0) {
+                        hFind = PlatformFs.WinFindFirstFileExW(wPat, 1, findData, 0, 0, 2);
+                    }
+                } finally {
+                    if (wPat != 0) { Wide.Free(wPat); }
+                }
                 if (hFind == -1 || hFind == 0) { continue; }
                 try {
                     while (true) {

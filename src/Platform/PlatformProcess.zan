@@ -113,9 +113,12 @@ public partial class PlatformProcess {
         if (pid <= 4) { return true; }
         nint proc = PlatformProcess.WinOpenProcess(0x00100000 /*SYNCHRONIZE*/, 0, pid);
         if (proc == 0) { return false; }
-        int w = PlatformProcess.WinWaitForSingleObject(proc, 0);
-        PlatformProcess.WinCloseHandle(proc);
-        return w == 258; // WAIT_TIMEOUT -> still alive
+        try {
+            int w = PlatformProcess.WinWaitForSingleObject(proc, 0);
+            return w == 258; // WAIT_TIMEOUT -> still alive
+        } finally {
+            PlatformProcess.WinCloseHandle(proc);
+        }
         #else
         return PlatformProcess.PosixIsProcessAlive(pid);
         #endif
@@ -280,9 +283,11 @@ public partial class PlatformProcess {
             if (hr != 0) { return ""; }
             nint psz = new Span<nint>(pOut, 1)[0];
             if (psz == 0) { return ""; }
-            string res = Wide.Read(psz);
-            PlatformProcess.WinCoTaskMemFree(psz);
-            return res;
+            try {
+                return Wide.Read(psz);
+            } finally {
+                PlatformProcess.WinCoTaskMemFree(psz);
+            }
         } finally {
             Wide.Free(wGuid);
             NativeMemory.Free(iid);

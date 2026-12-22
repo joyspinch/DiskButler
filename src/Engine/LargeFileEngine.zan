@@ -315,8 +315,14 @@ public class LargeFileEngine {
             string pat = prefix + "*";
             if (pat.Length >= 240 && !pat.StartsWith("\\\\?\\")) { pat = "\\\\?\\" + pat; }
             nint wPat = Wide.Of(pat);
-            nint hFind = LargeFileEngine.WinFindFirstFileExW(wPat, 1, findData, 0, 0, 2);
-            Wide.Free(wPat);
+            nint hFind = -1;
+            try {
+                if (wPat != 0) {
+                    hFind = LargeFileEngine.WinFindFirstFileExW(wPat, 1, findData, 0, 0, 2);
+                }
+            } finally {
+                if (wPat != 0) { Wide.Free(wPat); }
+            }
             if (hFind == -1 || hFind == 0) { continue; }
             try {
                 while (true) {
