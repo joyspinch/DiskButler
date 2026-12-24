@@ -127,7 +127,27 @@ class PosixEngineTests {
 
     static void TestCleanupAndDuplicates(string scratch) {
         List<CleanupRuleDef> wl = CleanupEngine.BuildWhitelist();
-        PosixEngineTests.Check(wl.Count >= 5, "CleanupEngine POSIX whitelist populated (" + Convert.ToString(wl.Count) + ")");
+        PosixEngineTests.Check(wl.Count >= 10, "CleanupEngine POSIX whitelist populated (" + Convert.ToString(wl.Count) + ")");
+
+        int safeNonBrowser = 0;
+        bool hasDevSafe = false;
+        bool hasIdeSafe = false;
+        for (int i = 0; i < wl.Count; i = i + 1) {
+            CleanupRuleDef r = wl[i];
+            if (r.safety == SafetyLevel.Safe && !r.needAdmin && r.group != "浏览器缓存") {
+                safeNonBrowser = safeNonBrowser + 1;
+            }
+            if (r.id == "posix-dev-cache" && r.safety == SafetyLevel.Safe) { hasDevSafe = true; }
+            if (r.id == "posix-ide-cache" && r.safety == SafetyLevel.Safe) { hasIdeSafe = true; }
+        }
+        PosixEngineTests.Check(safeNonBrowser >= 3 && hasDevSafe && hasIdeSafe,
+            "CleanupEngine exposes multiple Safe non-browser cache rules (" + Convert.ToString(safeNonBrowser) + ")");
+
+        KnowledgeHit? goHit = KnowledgeBase.Classify("/Users/demo/Library/Caches/go-build/00");
+        KnowledgeHit? safariHit = KnowledgeBase.Classify("/Users/demo/Library/Caches/com.apple.Safari/WebKitCache");
+        PosixEngineTests.Check(goHit != null && goHit.category == NodeCategory.Cache && goHit.safety == SafetyLevel.Safe
+            && safariHit != null && safariHit.category == NodeCategory.Cache && safariHit.safety == SafetyLevel.Safe,
+            "KnowledgeBase classifies Safari & Go build caches as Cache/Safe");
 
         List<string> badIds = new List<string>();
         badIds.Add("evil-non-whitelist-id");

@@ -64,8 +64,8 @@ internal class TempSubMeasure {
 }
 
 // 磁盘清理引擎（Windows 规则在本文件，macOS / Linux 规则在 CleanupEngine.Posix.zan）：
-// 1. 严格后端 ID 白名单 + 细粒度临时目录子项展开（%LOCALAPPDATA%\Temp / C:\Windows\Temp）+ 严格安全路径校验；
-// 2. 全面覆盖系统更新/优化分发/日志/转储/WER/缩略图/显卡着色器/Chrome&Edge&Firefox 多配置/开发工具链缓存；
+// 1. 严格后端 ID 白名单 + 细粒度临时/应用缓存目录子项展开 + 自动跨规则去重 + 严格安全路径校验；
+// 2. 全面覆盖系统更新/优化分发/日志/转储/WER/缩略图/显卡着色器/主流浏览器多配置/桌面客户端/开发工具链与编辑器缓存；
 // 3. Restart Manager 精准反查文件占用进程 + 移入回收站缓冲 + 重启自动清理登记；
 // 4. 大文件/重复安装包三段式哈希扫描（大小 -> 首尾 4KB -> 全量 FNV-1a 64 位）。
 public partial class CleanupEngine {
@@ -244,7 +244,8 @@ public partial class CleanupEngine {
         if (userDataDir == "" || !Directory.Exists(userDataDir)) { return; }
         string sep = PlatformPaths.Separator();
         string[] topCaches = new string[] {
-            "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "GPUPersistentCache", "Crashpad" + sep + "reports"
+            "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "GPUPersistentCache",
+            "Crashpad" + sep + "reports", "Crashpad" + sep + "completed"
         };
         for (int i = 0; i < topCaches.Length; i = i + 1) {
             string p = PlatformPaths.Combine(userDataDir, topCaches[i]);
@@ -252,11 +253,12 @@ public partial class CleanupEngine {
         }
         List<string> subDirs = Directory.GetDirectories(userDataDir);
         string[] profCaches = new string[] {
-            "Cache", "Code Cache", "GPUCache", "Service Worker" + sep + "CacheStorage"
+            "Cache", "Code Cache", "GPUCache", "DawnWebGPUCache", "DawnGraphiteCache",
+            "Service Worker" + sep + "CacheStorage"
         };
         for (int i = 0; i < subDirs.Count; i = i + 1) {
             string dn = subDirs[i];
-            if (dn == "Default" || dn.StartsWith("Profile ") || dn == "Guest Profile") {
+            if (dn == "Default" || dn.StartsWith("Profile ") || dn == "Guest Profile" || dn == "System Profile") {
                 for (int k = 0; k < profCaches.Length; k = k + 1) {
                     string cp = PlatformPaths.Combine(PlatformPaths.Combine(userDataDir, dn), profCaches[k]);
                     if (Directory.Exists(cp)) { paths.Add(cp); }
@@ -269,8 +271,35 @@ public partial class CleanupEngine {
         if (profilesDir == "" || !Directory.Exists(profilesDir)) { return; }
         List<string> subDirs = Directory.GetDirectories(profilesDir);
         for (int i = 0; i < subDirs.Count; i = i + 1) {
-            string cp = PlatformPaths.Combine(PlatformPaths.Combine(profilesDir, subDirs[i]), "cache2");
+            string prof = PlatformPaths.Combine(profilesDir, subDirs[i]);
+            string cp = PlatformPaths.Combine(prof, "cache2");
+            string sp = PlatformPaths.Combine(prof, "startupCache");
+            string op = PlatformPaths.Combine(prof, "OfflineCache");
             if (Directory.Exists(cp)) { paths.Add(cp); }
+            if (Directory.Exists(sp)) { paths.Add(sp); }
+            if (Directory.Exists(op)) { paths.Add(op); }
+        }
+    }
+
+    private static void AddElectronAppCaches(List<string> paths, string appDir, bool includeEditorLogs) {
+        if (appDir == "" || !Directory.Exists(appDir)) { return; }
+        string sep = PlatformPaths.Separator();
+        string[] baseDirs = new string[] {
+            "Cache", "Code Cache", "GPUCache", "DawnWebGPUCache", "DawnGraphiteCache"
+        };
+        for (int i = 0; i < baseDirs.Length; i = i + 1) {
+            string p = PlatformPaths.Combine(appDir, baseDirs[i]);
+            if (Directory.Exists(p)) { paths.Add(p); }
+        }
+        if (includeEditorLogs) {
+            string[] extraDirs = new string[] {
+                "CachedData", "CachedExtensionVSIXs",
+                "Crashpad" + sep + "completed", "Crashpad" + sep + "reports", "logs"
+            };
+            for (int i = 0; i < extraDirs.Length; i = i + 1) {
+                string p = PlatformPaths.Combine(appDir, extraDirs[i]);
+                if (Directory.Exists(p)) { paths.Add(p); }
+            }
         }
     }
 
@@ -278,10 +307,41 @@ public partial class CleanupEngine {
         if (jbDir == "" || !Directory.Exists(jbDir)) { return; }
         List<string> subDirs = Directory.GetDirectories(jbDir);
         for (int i = 0; i < subDirs.Count; i = i + 1) {
-            string c = PlatformPaths.Combine(PlatformPaths.Combine(jbDir, subDirs[i]), "caches");
-            string l = PlatformPaths.Combine(PlatformPaths.Combine(jbDir, subDirs[i]), "log");
+            string prod = PlatformPaths.Combine(jbDir, subDirs[i]);
+            string c = PlatformPaths.Combine(prod, "caches");
+            string l = PlatformPaths.Combine(prod, "log");
+            string t = PlatformPaths.Combine(prod, "tmp");
             if (Directory.Exists(c)) { paths.Add(c); }
             if (Directory.Exists(l)) { paths.Add(l); }
+            if (Directory.Exists(t)) { paths.Add(t); }
+        }
+    }
+
+    private static void AddJetBrainsProductDirs(List<string> paths, string jbRoot) {
+        if (jbRoot == "" || !Directory.Exists(jbRoot)) { return; }
+        List<string> subDirs = Directory.GetDirectories(jbRoot);
+        for (int i = 0; i < subDirs.Count; i = i + 1) {
+            string prod = PlatformPaths.Combine(jbRoot, subDirs[i]);
+            if (Directory.Exists(prod)) { paths.Add(prod); }
+        }
+    }
+
+    private static void AddAndroidStudioDirs(List<string> paths, string googleRoot, bool wholeProductDir) {
+        if (googleRoot == "" || !Directory.Exists(googleRoot)) { return; }
+        List<string> subDirs = Directory.GetDirectories(googleRoot);
+        for (int i = 0; i < subDirs.Count; i = i + 1) {
+            if (!subDirs[i].StartsWith("AndroidStudio")) { continue; }
+            string prod = PlatformPaths.Combine(googleRoot, subDirs[i]);
+            if (wholeProductDir) {
+                if (Directory.Exists(prod)) { paths.Add(prod); }
+            } else {
+                string c = PlatformPaths.Combine(prod, "caches");
+                string l = PlatformPaths.Combine(prod, "log");
+                string t = PlatformPaths.Combine(prod, "tmp");
+                if (Directory.Exists(c)) { paths.Add(c); }
+                if (Directory.Exists(l)) { paths.Add(l); }
+                if (Directory.Exists(t)) { paths.Add(t); }
+            }
         }
     }
 
@@ -370,7 +430,8 @@ public partial class CleanupEngine {
         dumps.group = "系统垃圾";
         dumps.kind = "junk";
         dumps.safety = SafetyLevel.Safe;
-        dumps.description = "应用程序崩溃产生的诊断 dump 文件，普通用户无需保留。";
+        dumps.minAgeDays = 3;
+        dumps.description = "应用程序崩溃产生的诊断 dump 文件（保留近 3 天），普通用户无需长期保留。";
         if (local != "") { dumps.paths.Add(Path.Combine(local, "CrashDumps")); }
         rules.Add(dumps);
 
@@ -381,7 +442,8 @@ public partial class CleanupEngine {
         wer.group = "系统垃圾";
         wer.kind = "junk";
         wer.safety = SafetyLevel.Safe;
-        wer.description = "系统崩溃或未响应生成的报告归档与队列缓存。";
+        wer.minAgeDays = 3;
+        wer.description = "系统崩溃或未响应生成的历史错误报告归档与队列缓存。";
         if (local != "") { wer.paths.Add(Path.Combine(Path.Combine(Path.Combine(local, "Microsoft"), "Windows"), "WER")); }
         wer.paths.Add("C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportArchive");
         wer.paths.Add("C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportQueue");
@@ -434,11 +496,12 @@ public partial class CleanupEngine {
         // 11. Chrome 多配置网页缓存
         CleanupRuleDef chromeCache = new CleanupRuleDef();
         chromeCache.id = "browser-cache-chrome";
-        chromeCache.name = "Google Chrome 全配置网页/GPU 缓存";
+        chromeCache.name = "Google Chrome 全配置网页/字节码/GPU 缓存";
         chromeCache.group = "浏览器缓存";
         chromeCache.kind = "cache";
         chromeCache.safety = SafetyLevel.Safe;
-        chromeCache.description = "扫描全部 Chrome 用户配置下的 Cache / Code Cache / GPUCache，保留书签、密码与登录态。";
+        chromeCache.minAgeDays = 1;
+        chromeCache.description = "扫描全部 Chrome 用户配置下的 Cache / Code Cache / GPUCache / Service Worker 缓存，保留书签、密码与登录态。";
         if (local != "") {
             CleanupEngine.AddBrowserProfileCaches(chromeCache.paths, Path.Combine(Path.Combine(Path.Combine(local, "Google"), "Chrome"), "User Data"));
         }
@@ -447,11 +510,12 @@ public partial class CleanupEngine {
         // 12. Edge 多配置网页缓存
         CleanupRuleDef edgeCache = new CleanupRuleDef();
         edgeCache.id = "browser-cache-edge";
-        edgeCache.name = "Microsoft Edge 全配置网页/GPU 缓存";
+        edgeCache.name = "Microsoft Edge 全配置网页/字节码/GPU 缓存";
         edgeCache.group = "浏览器缓存";
         edgeCache.kind = "cache";
         edgeCache.safety = SafetyLevel.Safe;
-        edgeCache.description = "扫描全部 Edge 用户配置下的 Cache / Code Cache / GPUCache，保留书签、密码与登录态。";
+        edgeCache.minAgeDays = 1;
+        edgeCache.description = "扫描全部 Edge 用户配置下的 Cache / Code Cache / GPUCache / Service Worker 缓存，保留书签、密码与登录态。";
         if (local != "") {
             CleanupEngine.AddBrowserProfileCaches(edgeCache.paths, Path.Combine(Path.Combine(Path.Combine(local, "Microsoft"), "Edge"), "User Data"));
         }
@@ -460,72 +524,166 @@ public partial class CleanupEngine {
         // 13. Firefox 缓存
         CleanupRuleDef ffCache = new CleanupRuleDef();
         ffCache.id = "browser-cache-firefox";
-        ffCache.name = "Mozilla Firefox 网页缓存";
+        ffCache.name = "Mozilla Firefox 网页与启动缓存";
         ffCache.group = "浏览器缓存";
         ffCache.kind = "cache";
         ffCache.safety = SafetyLevel.Safe;
-        ffCache.description = "仅清理 Firefox 各配置下的 cache2 静态缓存，保留书签与扩展数据。";
+        ffCache.minAgeDays = 1;
+        ffCache.description = "仅清理 Firefox 各配置下的 cache2 与 startupCache 静态缓存，保留书签与扩展数据。";
         if (local != "") {
             CleanupEngine.AddFirefoxCaches(ffCache.paths, Path.Combine(Path.Combine(Path.Combine(local, "Mozilla"), "Firefox"), "Profiles"));
         }
         rules.Add(ffCache);
 
-        // 14. 安装器更新缓存 (SquirrelTemp)
-        CleanupRuleDef sqTemp = new CleanupRuleDef();
-        sqTemp.id = "squirrel-temp";
-        sqTemp.name = "桌面应用更新残留 (SquirrelTemp)";
-        sqTemp.group = "临时目录";
-        sqTemp.kind = "junk";
-        sqTemp.safety = SafetyLevel.Safe;
-        sqTemp.minAgeDays = 1;
-        sqTemp.description = "Electron / 桌面客户端自动更新遗留的安装包缓存。";
-        if (local != "") { sqTemp.paths.Add(Path.Combine(local, "SquirrelTemp")); }
-        rules.Add(sqTemp);
+        // 14. Brave / Arc / Chromium / Vivaldi 更多浏览器缓存
+        CleanupRuleDef moreBrowsers = new CleanupRuleDef();
+        moreBrowsers.id = "browser-cache-more";
+        moreBrowsers.name = "Brave / Arc / Chromium / Vivaldi 浏览器缓存";
+        moreBrowsers.group = "浏览器缓存";
+        moreBrowsers.kind = "cache";
+        moreBrowsers.safety = SafetyLevel.Safe;
+        moreBrowsers.minAgeDays = 1;
+        moreBrowsers.description = "清理 Brave、Arc、Chromium 与 Vivaldi 的网页、字节码与 GPU 缓存，保留账号登录与书签。";
+        if (local != "") {
+            CleanupEngine.AddBrowserProfileCaches(moreBrowsers.paths, Path.Combine(Path.Combine(Path.Combine(local, "BraveSoftware"), "Brave-Browser"), "User Data"));
+            CleanupEngine.AddBrowserProfileCaches(moreBrowsers.paths, Path.Combine(Path.Combine(local, "Arc"), "User Data"));
+            CleanupEngine.AddBrowserProfileCaches(moreBrowsers.paths, Path.Combine(Path.Combine(local, "Chromium"), "User Data"));
+            CleanupEngine.AddBrowserProfileCaches(moreBrowsers.paths, Path.Combine(Path.Combine(local, "Vivaldi"), "User Data"));
+        }
+        if (moreBrowsers.paths.Count > 0) { rules.Add(moreBrowsers); }
 
-        // 15. 开发包管理器缓存（cache）
+        // 15. 桌面客户端网页缓存与自动更新残留 (SquirrelTemp / Electron 应用纯缓存)
+        CleanupRuleDef desktopCache = new CleanupRuleDef();
+        desktopCache.id = "squirrel-temp";
+        desktopCache.name = "桌面客户端网页缓存与更新残留 (SquirrelTemp / Slack / Discord / Notion / Spotify)";
+        desktopCache.group = "应用缓存";
+        desktopCache.kind = "cache";
+        desktopCache.safety = SafetyLevel.Safe;
+        desktopCache.minAgeDays = 3;
+        desktopCache.description = "清理桌面客户端自动更新遗留的安装包缓存以及网页/GPU/试听缓存，不触碰账号与个人文档。";
+        if (local != "") {
+            desktopCache.paths.Add(Path.Combine(local, "SquirrelTemp"));
+            string spData = Path.Combine(Path.Combine(local, "Spotify"), "Data");
+            if (Directory.Exists(spData)) { desktopCache.paths.Add(spData); }
+        }
+        if (roaming != "") {
+            string[] winApps = new string[] { "Slack", "discord", "Notion", "Figma" };
+            for (int i = 0; i < winApps.Length; i = i + 1) {
+                CleanupEngine.AddElectronAppCaches(desktopCache.paths, Path.Combine(roaming, winApps[i]), false);
+            }
+        }
+        rules.Add(desktopCache);
+
+        // 16. 开发包下载与编译构建缓存（100% 纯缓存副本，不含解包运行仓库）
         CleanupRuleDef devCache = new CleanupRuleDef();
         devCache.id = "dev-pkg-cache";
-        devCache.name = "开发包管理器缓存 (npm / pip / uv / NuGet / Cargo / Gradle)";
+        devCache.name = "开发包下载与构建缓存 (npm / pip / uv / Bun / Yarn / Go / Cargo / Gradle / Zig)";
         devCache.group = "开发与 AI 缓存";
         devCache.kind = "cache";
         devCache.safety = SafetyLevel.Safe;
         devCache.minAgeDays = 7;
-        devCache.description = "清理 7 天以上未访问的包下载缓存，不影响已安装项目；整仓长期省空间建议用「空间搬家」。";
+        devCache.description = "清理 7 天以上的包管理器下载压缩包与编译构建缓存，不影响已安装项目，下次构建按需自动重下。";
         if (local != "") {
             devCache.paths.Add(Path.Combine(local, "npm-cache"));
             devCache.paths.Add(Path.Combine(Path.Combine(local, "npm"), "_cacache"));
             devCache.paths.Add(Path.Combine(Path.Combine(local, "pip"), "cache"));
             devCache.paths.Add(Path.Combine(Path.Combine(local, "uv"), "cache"));
             devCache.paths.Add(Path.Combine(Path.Combine(local, "Yarn"), "Cache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(local, "pnpm-cache"), "dlx"));
+            devCache.paths.Add(Path.Combine(Path.Combine(local, "pnpm-cache"), "metadata"));
+            devCache.paths.Add(Path.Combine(local, "go-build"));
+            devCache.paths.Add(Path.Combine(Path.Combine(local, "NuGet"), "v3-cache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(local, "Composer"), "files"));
+            devCache.paths.Add(Path.Combine(local, "node-gyp"));
         }
         if (userProf != "") {
-            devCache.paths.Add(Path.Combine(Path.Combine(userProf, ".nuget"), "packages"));
+            devCache.paths.Add(Path.Combine(Path.Combine(userProf, ".npm"), "_cacache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(userProf, ".npm"), "_npx"));
+            devCache.paths.Add(Path.Combine(Path.Combine(Path.Combine(userProf, ".bun"), "install"), "cache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(Path.Combine(userProf, ".yarn"), "berry"), "cache"));
             devCache.paths.Add(Path.Combine(Path.Combine(Path.Combine(userProf, ".cargo"), "registry"), "cache"));
             devCache.paths.Add(Path.Combine(Path.Combine(userProf, ".gradle"), "caches"));
+            devCache.paths.Add(Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(userProf, "go"), "pkg"), "mod"), "cache"), "download"));
+            devCache.paths.Add(Path.Combine(Path.Combine(userProf, ".cache"), "zig"));
+            devCache.paths.Add(Path.Combine(Path.Combine(Path.Combine(userProf, ".cache"), "zan"), "gen"));
+            devCache.paths.Add(Path.Combine(Path.Combine(userProf, ".android"), "build-cache"));
+            devCache.paths.Add(Path.Combine(Path.Combine(userProf, ".android"), "cache"));
         }
         rules.Add(devCache);
 
-        // 16. 编辑器与 IDE 缓存
+        // 17. 本地解包依赖仓库 (.nuget\packages / .m2\repository)
+        if (userProf != "") {
+            CleanupRuleDef localRepo = new CleanupRuleDef();
+            localRepo.id = "dev-local-repo";
+            localRepo.name = "本地解包依赖仓库 (.nuget\\packages / .m2\\repository)";
+            localRepo.group = "开发与 AI 缓存";
+            localRepo.kind = "cache";
+            localRepo.safety = SafetyLevel.Caution;
+            localRepo.minAgeDays = 14;
+            localRepo.description = "NuGet 与 Maven 解包后的本地依赖库（保留近 14 天）；长期开发更推荐用「空间搬家」整体迁移。";
+            string ngp = Path.Combine(Path.Combine(userProf, ".nuget"), "packages");
+            string m2p = Path.Combine(Path.Combine(userProf, ".m2"), "repository");
+            if (Directory.Exists(ngp)) { localRepo.paths.Add(ngp); }
+            if (Directory.Exists(m2p)) { localRepo.paths.Add(m2p); }
+            if (localRepo.paths.Count > 0) { rules.Add(localRepo); }
+        }
+
+        // 18. VS Code / Cursor / Windsurf 编辑器纯缓存与旧日志
         CleanupRuleDef ideCache = new CleanupRuleDef();
         ideCache.id = "ide-cache";
-        ideCache.name = "VS Code / JetBrains 编辑器缓存与历史日志";
+        ideCache.name = "VS Code / Cursor / Windsurf 编辑器缓存与旧日志";
         ideCache.group = "开发与 AI 缓存";
         ideCache.kind = "cache";
         ideCache.safety = SafetyLevel.Safe;
-        ideCache.minAgeDays = 7;
-        ideCache.description = "清理 7 天以上的编辑器界面缓存、已安装扩展包压缩缓存及旧日志，保留代码与配置。";
+        ideCache.minAgeDays = 3;
+        ideCache.description = "清理 3 天以上的编辑器页面/字节码/GPU 缓存、已安装扩展包备份及旧日志，保留代码、设置与已装扩展。";
         if (roaming != "") {
-            ideCache.paths.Add(Path.Combine(Path.Combine(roaming, "Code"), "Cache"));
-            ideCache.paths.Add(Path.Combine(Path.Combine(roaming, "Code"), "CachedData"));
-            ideCache.paths.Add(Path.Combine(Path.Combine(roaming, "Code"), "CachedExtensionVSIXs"));
-            ideCache.paths.Add(Path.Combine(Path.Combine(roaming, "Code"), "logs"));
-        }
-        if (local != "") {
-            CleanupEngine.AddJetBrainsCaches(ideCache.paths, Path.Combine(local, "JetBrains"));
+            string[] winEditors = new string[] { "Code", "Cursor", "Windsurf", "VSCodium" };
+            for (int i = 0; i < winEditors.Length; i = i + 1) {
+                CleanupEngine.AddElectronAppCaches(ideCache.paths, Path.Combine(roaming, winEditors[i]), true);
+            }
+            if (ideCache.paths.Count == 0) {
+                ideCache.paths.Add(Path.Combine(Path.Combine(roaming, "Code"), "Cache"));
+            }
         }
         rules.Add(ideCache);
 
-        // 17. 音视频与办公软件日志缓存（caution -> 优先进回收站，绝不碰聊天数据库）
+        // 19. JetBrains / Android Studio 索引缓存与日志
+        if (local != "") {
+            CleanupRuleDef jbCache = new CleanupRuleDef();
+            jbCache.id = "jetbrains-cache";
+            jbCache.name = "JetBrains / Android Studio 索引缓存与日志";
+            jbCache.group = "开发与 AI 缓存";
+            jbCache.kind = "cache";
+            jbCache.safety = SafetyLevel.Caution;
+            jbCache.minAgeDays = 7;
+            jbCache.description = "IDEA / PyCharm / CLion / Android Studio 索引缓存与日志（保留近 7 天），清理后打开项目会重新建立索引。";
+            CleanupEngine.AddJetBrainsCaches(jbCache.paths, Path.Combine(local, "JetBrains"));
+            CleanupEngine.AddAndroidStudioDirs(jbCache.paths, Path.Combine(local, "Google"), false);
+            if (jbCache.paths.Count > 0) { rules.Add(jbCache); }
+        }
+
+        // 20. Adobe 媒体渲染缓存（Premiere / After Effects 可再生峰值与媒体缓存）
+        if (roaming != "") {
+            string adobeCommon = Path.Combine(Path.Combine(roaming, "Adobe"), "Common");
+            string mc1 = Path.Combine(adobeCommon, "Media Cache Files");
+            string mc2 = Path.Combine(adobeCommon, "Media Cache");
+            if (Directory.Exists(mc1) || Directory.Exists(mc2)) {
+                CleanupRuleDef adobeCache = new CleanupRuleDef();
+                adobeCache.id = "adobe-media-cache";
+                adobeCache.name = "Adobe 音视频渲染媒体缓存 (Media Cache)";
+                adobeCache.group = "应用缓存";
+                adobeCache.kind = "cache";
+                adobeCache.safety = SafetyLevel.Safe;
+                adobeCache.minAgeDays = 7;
+                adobeCache.description = "Premiere / After Effects 生成的波形与媒体预览缓存（保留近 7 天），不影响工程文件与原始素材。";
+                if (Directory.Exists(mc1)) { adobeCache.paths.Add(mc1); }
+                if (Directory.Exists(mc2)) { adobeCache.paths.Add(mc2); }
+                rules.Add(adobeCache);
+            }
+        }
+
+        // 21. 音视频与办公软件日志缓存（caution -> 优先进回收站，绝不碰聊天数据库）
         CleanupRuleDef mediaCache = new CleanupRuleDef();
         mediaCache.id = "media-app-cache";
         mediaCache.name = "音视频缓存与社交软件日志 (云音乐 / B站 / 微信QQ日志)";
@@ -587,17 +745,16 @@ public partial class CleanupEngine {
         CleanupEngine.BuildPosixWhitelist(rules);
         #endif
 
-        // 不清理刚写入的缓存。日志、开发依赖和系统项交给用户逐项决定。
+        // 不清理刚写入的活跃文件；需要管理员提权的系统级规则统一归为需确认项。
         for (int i = 0; i < rules.Count; i = i + 1) {
             CleanupRuleDef rule = rules[i];
             if (!rule.wholeDirToTrash && rule.minAgeDays < 1) { rule.minAgeDays = 1; }
-            if (rule.needAdmin || rule.id == "dev-pkg-cache" || rule.id == "posix-dev-cache" || rule.id == "wer-reports"
-                || rule.id == "crash-dumps" || rule.id == "posix-ide-cache" || rule.id == "linux-jetbrains-cache" || rule.id == "ide-cache") {
+            if (rule.needAdmin) {
                 rule.safety = SafetyLevel.Caution;
             }
         }
 
-        // 18. 回收站（data，永不默认勾选）
+        // 回收站 / 废纸篓（data，永不默认勾选，必须单独确认）
         CleanupRuleDef recycle = new CleanupRuleDef();
         recycle.id = "recycle-bin";
         recycle.name = "清空" + PlatformPaths.TrashName() + "（永久删除）";
@@ -620,6 +777,35 @@ public partial class CleanupEngine {
         for (int i = 0; i < parts.Count; i = i + 1) {
             string p = parts[i];
             if (p != "" && low.StartsWith(p.ToLower())) { return true; }
+        }
+        return false;
+    }
+
+    // 判断展开出的子目录是否已被其他专项规则覆盖（避免在 ~/Library/Caches 或 ~/.cache 通用展开里重复计量）
+    private static bool IsCoveredByOtherRule(string subPath, string selfId, List<CleanupRuleDef> allDefs) {
+        string normSub = CleanupEngine.NormalizeWinPath(subPath);
+        if (normSub == "") { return false; }
+        string sep = PlatformPaths.Separator();
+        #if WINDOWS
+        string cmpSub = normSub.ToLower();
+        #else
+        string cmpSub = normSub;
+        #endif
+        for (int i = 0; i < allDefs.Count; i = i + 1) {
+            CleanupRuleDef other = allDefs[i];
+            if (other.id == selfId) { continue; }
+            for (int p = 0; p < other.paths.Count; p = p + 1) {
+                string rawP = CleanupEngine.NormalizeWinPath(other.paths[p]);
+                if (rawP == "") { continue; }
+                #if WINDOWS
+                string cmpP = rawP.ToLower();
+                #else
+                string cmpP = rawP;
+                #endif
+                if (cmpP == cmpSub || cmpP.StartsWith(cmpSub + sep)) {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -700,7 +886,7 @@ public partial class CleanupEngine {
                 List<CleanupItem> ruleItems = new List<CleanupItem>();
 
                 if (d.expandSubdirs) {
-                    CleanupEngine.ExpandTempRuleItems(d, nowTicks, isAdmin, token, bf, ruleItems, onItem);
+                    CleanupEngine.ExpandTempRuleItems(d, defs, nowTicks, isAdmin, token, bf, ruleItems, onItem);
                 } else {
                     CleanupItem item = new CleanupItem();
                     item.id = d.id;
@@ -783,6 +969,7 @@ public partial class CleanupEngine {
 
     private static void ExpandTempRuleItems(
         CleanupRuleDef d,
+        List<CleanupRuleDef> allDefs,
         long nowTicks,
         bool isAdmin,
         CancellationToken? token,
@@ -796,7 +983,7 @@ public partial class CleanupEngine {
         string filesPrefix = d.id == "win-temp" ? "wintemp-files|" : "temp-files|";
         string rowLabel = d.id == "win-temp" ? "系统临时子目录 · " : "临时子目录 · ";
         if (d.subItemLabel != "") { rowLabel = d.subItemLabel; }
-        string subGroup = d.wholeDirToTrash ? d.group : "临时目录明细";
+        string subGroup = (d.wholeDirToTrash || d.subItemLabel != "") ? d.group : "临时目录明细";
         bool emittedAny = false;
 
         for (int p = 0; p < d.paths.Count; p = p + 1) {
@@ -842,7 +1029,7 @@ public partial class CleanupEngine {
                 if ((a & (PlatformFs.FILE_ATTR_DEVICE | PlatformFs.FILE_ATTR_REPARSE_POINT | PlatformFs.FILE_ATTR_READONLY)) != 0) { continue; }
                 if ((a & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
                     if ((a & PlatformFs.FILE_ATTR_REPARSE_POINT) != 0) { continue; }
-                    if (names[i].StartsWith(".") && d.wholeDirToTrash) { continue; }
+                    if (names[i].StartsWith(".") && (d.wholeDirToTrash || d.subdirsOnly)) { continue; }
                     string subPath = dirBase + names[i];
                     if (d.wholeDirToTrash && d.expandDepth >= 2) {
                         List<string> n2 = new List<string>();
@@ -870,6 +1057,11 @@ public partial class CleanupEngine {
                         }
                     } else {
                         if (!CleanupEngine.MatchNamePrefix(names[i], d.namePrefixFilter)) { continue; }
+                        if (!d.wholeDirToTrash) {
+                            if (CleanupEngine.IsCoveredByOtherRule(subPath, d.id, allDefs)) { continue; }
+                            KnowledgeHit? kbHit = KnowledgeBase.Classify(subPath);
+                            if (kbHit != null && kbHit.safety == SafetyLevel.Keep) { continue; }
+                        }
                         PlatformFs.FastMeasureSubtreeParallel(subPath, cutoff, 2, token, bf);
                         if (bf[0] > 0L) {
                             TempSubMeasure m = new TempSubMeasure();
@@ -887,7 +1079,7 @@ public partial class CleanupEngine {
                 }
             }
 
-            // 按体积降序排序，前 30 大子目录独立成行，便于逐项勾选
+            // 按体积降序排序，前 40 大子目录独立成行，便于逐项勾选
             for (int i = 0; i < subList.Count - 1; i = i + 1) {
                 int best = i;
                 for (int j = i + 1; j < subList.Count; j = j + 1) {
@@ -922,7 +1114,7 @@ public partial class CleanupEngine {
                 if (onItem != null && (token == null || !token.IsCancellationRequested)) { onItem(fItem); }
             }
 
-            int cap = d.wholeDirToTrash ? 40 : 20;
+            int cap = 40;
             int subLimit = subList.Count < cap ? subList.Count : cap;
             for (int i = 0; i < subLimit; i = i + 1) {
                 if (token != null && token.IsCancellationRequested) { break; }
@@ -958,6 +1150,7 @@ public partial class CleanupEngine {
             emptyRow.group = d.group;
             emptyRow.kind = d.kind;
             emptyRow.safety = d.safety;
+            emptyRow.moveToRecycleBin = d.moveToRecycleBin;
             emptyRow.minAgeDays = d.minAgeDays;
             emptyRow.needAdmin = d.needAdmin;
             emptyRow.description = d.description;
@@ -1038,8 +1231,9 @@ public partial class CleanupEngine {
                     continue;
                 }
                 long cutoffSub = nowTicks - (long)CleanupEngine.TempRuleMinAge(defs, target) * CleanupEngine.ONE_DAY_FILETIME_TICKS;
+                bool subToTrash = CleanupEngine.TempRuleMoveToTrash(defs, target);
                 int processedBefore = report.deletedFiles + report.recycledFiles;
-                CleanupEngine.CleanDirContents(target, cutoffSub, false, false, "", scheduleRebootOnLock, report, lockedPaths);
+                CleanupEngine.CleanDirContents(target, cutoffSub, subToTrash, false, "", scheduleRebootOnLock, report, lockedPaths);
                 if (report.deletedFiles + report.recycledFiles == processedBefore || !PlatformFs.PlainPath(target)) { continue; }
                 List<string> remF = Directory.GetFileNames(target);
                 List<string> remD = Directory.GetDirectories(target);
@@ -1100,12 +1294,24 @@ public partial class CleanupEngine {
         string norm = CleanupEngine.NormalizeWinPath(target);
         for (int i = 0; i < defs.Count; i = i + 1) {
             CleanupRuleDef d = defs[i];
-            if (!d.expandSubdirs) { continue; }
+            if (!d.expandSubdirs || d.wholeDirToTrash) { continue; }
             for (int p = 0; p < d.paths.Count; p = p + 1) {
                 if (norm.StartsWith(CleanupEngine.NormalizeWinPath(d.paths[p]) + PlatformPaths.Separator())) { return d.minAgeDays; }
             }
         }
         return 1;
+    }
+
+    private static bool TempRuleMoveToTrash(List<CleanupRuleDef> defs, string target) {
+        string norm = CleanupEngine.NormalizeWinPath(target);
+        for (int i = 0; i < defs.Count; i = i + 1) {
+            CleanupRuleDef d = defs[i];
+            if (!d.expandSubdirs || d.wholeDirToTrash) { continue; }
+            for (int p = 0; p < d.paths.Count; p = p + 1) {
+                if (norm.StartsWith(CleanupEngine.NormalizeWinPath(d.paths[p]) + PlatformPaths.Separator())) { return d.moveToRecycleBin; }
+            }
+        }
+        return false;
     }
 
     private static void CleanDirContents(
@@ -1188,6 +1394,4 @@ public partial class CleanupEngine {
             }
         }
     }
-
-    // 扫描系统级空间大户（只读检测，无 UAC）：Windows 查休眠文件 / 系统临时目录 / VHDX / 驱动包；
 }

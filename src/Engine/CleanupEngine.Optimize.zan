@@ -26,42 +26,95 @@ internal class CacheEntry {
 
 internal class CacheSource {
     public List<CacheEntry> entries = new List<CacheEntry>();
+    public Dictionary<string, bool> seen = new Dictionary<string, bool>();
     public long bytes;
     public long picked;
     public int count;
     public int skipped;
+    public bool capped = false;
 }
 
-// 清单只接受内部白名单枚举出的文件。UI 可以改勾选，不能传入待删除的路径。
+// 首页「一键扫描」清单：仅收录内部白名单枚举出的 >7 天可再生缓存文件。
+// 覆盖四大类（浏览器缓存 / 系统与应用缓存 / 开发与包缓存 / 编辑器与 IDE），UI 可改勾选但不能传入路径。
 public class CachePlan {
+    public const int MAX_SOURCE_ENTRIES = 50000;
+
     private List<CacheSource> sources = new List<CacheSource>();
     private long cutoff;
     private bool ready = false;
     private long lastUpdate;
     private Action<CacheProgress>? notify;
 
-    public static int BrowserCount() {
-        #if WINDOWS
-        return 3;
-        #else
-        return 4;
-        #endif
+    public static int GroupCount() { return 4; }
+
+    public static string GroupName(int group) {
+        if (group == 0) { return "浏览器缓存"; }
+        if (group == 1) { return "系统与应用缓存"; }
+        if (group == 2) { return "开发与包缓存"; }
+        return "编辑器与 IDE";
     }
 
-    public static int SourceCount() {
-        #if MACOS
-        return CachePlan.BrowserCount();
-        #else
-        return CachePlan.BrowserCount() + 1;
-        #endif
+    public static int BrowserCount() { return 4; }
+
+    public static int SourceCount() { return 14; }
+
+    public static int SourceGroup(int source) {
+        if (source < 4) { return 0; }
+        if (source < 8) { return 1; }
+        if (source < 12) { return 2; }
+        return 3;
+    }
+
+    public static string SourceIcon(int source) {
+        if (source < 4) { return "globe"; }
+        if (source == 4 || source == 5) { return "image"; }
+        if (source == 6) { return "folder"; }
+        if (source == 7) { return "bug"; }
+        if (source == 8 || source == 9 || source == 10) { return "download"; }
+        if (source == 11) { return "archive"; }
+        return "code";
+    }
+
+    public static string SourceTileClass(int source) {
+        int m = source % 3;
+        if (m == 0) { return "tile sky"; }
+        if (m == 1) { return "tile sea"; }
+        return "tile iris";
     }
 
     public static string SourceName(int source) {
         if (source == 0) { return "Google Chrome"; }
         if (source == 1) { return "Microsoft Edge"; }
-        if (source == 2) { return "Firefox"; }
-        if (source < CachePlan.BrowserCount()) { return "Chromium"; }
-        return "文件缩略图";
+        if (source == 2) { return "Mozilla Firefox"; }
+        if (source == 3) {
+            #if MACOS
+            return "Safari / Arc / Brave 等浏览器";
+            #else
+            return "Brave / Arc / Chromium 等浏览器";
+            #endif
+        }
+        if (source == 4) { return "系统缩略图与临时缓存"; }
+        if (source == 5) { return "显卡着色器与图形缓存"; }
+        if (source == 6) { return "桌面客户端网页与影音缓存"; }
+        if (source == 7) { return "崩溃转储与旧诊断日志"; }
+        if (source == 8) {
+            #if MACOS
+            return "Homebrew 与组件包缓存";
+            #else
+            return "NuGet 与 Composer 包缓存";
+            #endif
+        }
+        if (source == 9) { return "前端包缓存 (npm / Yarn / Bun / pnpm)"; }
+        if (source == 10) { return "Python 与 Go 缓存 (pip / uv / Go)"; }
+        if (source == 11) {
+            #if MACOS
+            return "编译构建缓存 (Xcode / Cargo / Gradle)";
+            #else
+            return "编译构建缓存 (Cargo / Gradle / Zig)";
+            #endif
+        }
+        if (source == 12) { return "VS Code / Cursor 编辑器缓存"; }
+        return "JetBrains / Studio 索引与日志";
     }
 
     public int Count(int i) { return sources[i].entries.Count; }
@@ -113,9 +166,19 @@ public class CachePlan {
         return true;
     }
 
+    private static bool IsSkippedMetaFile(string name) {
+        if (name == "" || name == ".DS_Store" || name == "desktop.ini" || name == "CACHEDIR.TAG"
+            || name == "LOCK" || name == "lock" || name == ".lock" || name == ".gitkeep") {
+            return true;
+        }
+        string low = name.ToLower();
+        return low.EndsWith(".lock") || low.EndsWith(".pid") || low.EndsWith(".sock");
+    }
+
     private static bool CacheEntryName(string name, string kind) {
+        if (kind == "any") { return !CachePlan.IsSkippedMetaFile(name); }
         if (kind == "firefox") { return CachePlan.CacheHex(name, 40); }
-        if (kind == "thumb") { return name.Length == 36 && name.EndsWith(".png") && CachePlan.CacheHex(name.Substring(0,32), 32); }
+        if (kind == "thumb") { return name.Length == 36 && name.EndsWith(".png") && CachePlan.CacheHex(name.Substring(0, 32), 32); }
         if (kind == "explorer") {
             return name.StartsWith("thumbcache_") && name.EndsWith(".db") && name.Length > 14
                 && CachePlan.CacheHex(name.Substring(11, name.Length - 14), name.Length - 14);
@@ -123,7 +186,7 @@ public class CachePlan {
         if (kind != "chrome") { return false; }
         if (name.StartsWith("f_")) { return CachePlan.CacheHex(name.Substring(2), 6); }
         return name.Length == 18 && (name.EndsWith("_0") || name.EndsWith("_1") || name.EndsWith("_s"))
-            && CachePlan.CacheHex(name.Substring(0,16), 16);
+            && CachePlan.CacheHex(name.Substring(0, 16), 16);
     }
 
     private static bool Eligible(int flags) {
@@ -132,9 +195,46 @@ public class CachePlan {
             | PlatformFs.FILE_ATTR_SPARSE_FILE | PlatformFs.FILE_ATTR_RECALL_ON_OPEN | PlatformFs.FILE_ATTR_RECALL_ON_DATA_ACCESS)) == 0;
     }
 
+    private void TryAddCandidate(
+        CacheSource group,
+        int source,
+        string dir,
+        string name,
+        long size,
+        int attr,
+        long tick,
+        string kind) {
+        if (tick <= 0L || tick >= cutoff || size <= 0L || !CachePlan.CacheEntryName(name, kind)) { return; }
+        if (group.entries.Count >= CachePlan.MAX_SOURCE_ENTRIES) {
+            if (!group.capped) {
+                group.capped = true;
+                group.skipped = group.skipped + 1;
+            }
+            return;
+        }
+        string path = PlatformPaths.Combine(dir, name);
+        if (group.seen.ContainsKey(path)) { return; }
+        long seconds = tick / 10000000L - 11644473600L;
+        if (!CachePlan.Eligible(attr) || !PlatformFs.IsPlainFile(path) || File.GetSize64(path) != size
+            || PlatformFs.ModifiedSeconds(path) != seconds) {
+            group.skipped = group.skipped + 1;
+            return;
+        }
+        group.seen[path] = true;
+        CacheEntry entry = new CacheEntry();
+        entry.path = path;
+        entry.size = size;
+        entry.seconds = seconds;
+        group.entries.Add(entry);
+        group.bytes = group.bytes + entry.size;
+    }
+
     private void InspectFolder(int source, string dir, string kind, CancellationToken token) {
-        if (token.IsCancellationRequested || PlatformFs.GetFileAttrs(dir) == -1) { return; }
+        if (token.IsCancellationRequested || dir == "" || PlatformFs.GetFileAttrs(dir) == -1) { return; }
         CacheSource group = sources[source];
+        if (group.capped) { return; }
+        int da = PlatformFs.GetFileAttrs(dir);
+        if (da != -1 && (da & (PlatformFs.FILE_ATTR_REPARSE_POINT | PlatformFs.FILE_ATTR_DEVICE)) != 0) { return; }
         List<string> names = new List<string>();
         List<long> sizes = new List<long>();
         List<int> attrs = new List<int>();
@@ -144,78 +244,539 @@ public class CachePlan {
             return;
         }
         for (int k = 0; k < names.Count; k = k + 1) {
-            if (token.IsCancellationRequested) { return; }
+            if (token.IsCancellationRequested || group.capped) { return; }
             if (k % 64 == 0 && DateTime.GetCurrentUnixMilliseconds() - lastUpdate >= 100L) { Publish(source, false); }
-            if (ticks[k] <= 0L || ticks[k] >= cutoff || sizes[k] <= 0L || !CachePlan.CacheEntryName(names[k], kind)) { continue; }
-            string path = PlatformPaths.Combine(dir, names[k]);
-            long seconds = ticks[k] / 10000000L - 11644473600L;
-            if (!CachePlan.Eligible(attrs[k]) || !PlatformFs.IsPlainFile(path) || File.GetSize64(path) != sizes[k]
-                || PlatformFs.ModifiedSeconds(path) != seconds) {
-                group.skipped = group.skipped + 1;
-                continue;
+            if ((attrs[k] & PlatformFs.FILE_ATTR_DIRECTORY) != 0) { continue; }
+            TryAddCandidate(group, source, dir, names[k], sizes[k], attrs[k], ticks[k], kind);
+        }
+    }
+
+    private void InspectTree(int source, string dir, int maxDepth, CancellationToken token) {
+        if (token.IsCancellationRequested || maxDepth < 0 || dir == "" || PlatformFs.GetFileAttrs(dir) == -1) { return; }
+        CacheSource group = sources[source];
+        if (group.capped) { return; }
+        int da = PlatformFs.GetFileAttrs(dir);
+        if (da == -1 || (da & PlatformFs.FILE_ATTR_DIRECTORY) == 0
+            || (da & (PlatformFs.FILE_ATTR_REPARSE_POINT | PlatformFs.FILE_ATTR_DEVICE)) != 0) {
+            return;
+        }
+        List<string> names = new List<string>();
+        List<long> sizes = new List<long>();
+        List<int> attrs = new List<int>();
+        List<long> ticks = new List<long>();
+        if (!PlatformFs.PlainPath(dir) || PlatformFs.IsMountPoint(dir) || !PlatformFs.FastListDir(dir, names, sizes, attrs, ticks)) {
+            group.skipped = group.skipped + 1;
+            return;
+        }
+        for (int k = 0; k < names.Count; k = k + 1) {
+            if (token.IsCancellationRequested || group.capped) { return; }
+            if (k % 64 == 0 && DateTime.GetCurrentUnixMilliseconds() - lastUpdate >= 100L) { Publish(source, false); }
+            string childName = names[k];
+            if (childName == "" || childName == "." || childName == "..") { continue; }
+            int a = attrs[k];
+            if ((a & (PlatformFs.FILE_ATTR_REPARSE_POINT | PlatformFs.FILE_ATTR_DEVICE)) != 0) { continue; }
+            if ((a & PlatformFs.FILE_ATTR_DIRECTORY) != 0) {
+                if (maxDepth > 0) {
+                    InspectTree(source, PlatformPaths.Combine(dir, childName), maxDepth - 1, token);
+                }
+            } else {
+                TryAddCandidate(group, source, dir, childName, sizes[k], a, ticks[k], "any");
             }
-            CacheEntry entry = new CacheEntry();
-            entry.path = path;
-            entry.size = sizes[k];
-            entry.seconds = seconds;
-            group.entries.Add(entry);
-            group.bytes = group.bytes + entry.size;
+        }
+    }
+
+    private static bool IsChromiumProfileName(string name) {
+        return name == "Default" || name.StartsWith("Profile ") || name == "Guest Profile" || name == "System Profile";
+    }
+
+    private void InspectChromiumTopShaders(int source, string userDataRoot, CancellationToken token) {
+        if (userDataRoot == "" || !Directory.Exists(userDataRoot)) { return; }
+        if (!PlatformFs.PlainPath(userDataRoot) || PlatformFs.IsMountPoint(userDataRoot)) { return; }
+        string[] shaderDirs = new string[] { "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "GPUPersistentCache" };
+        for (int i = 0; i < shaderDirs.Length && !token.IsCancellationRequested; i = i + 1) {
+            InspectTree(source, PlatformPaths.Combine(userDataRoot, shaderDirs[i]), 3, token);
+        }
+    }
+
+    private void InspectChromiumProfileExtras(int source, string profileDir, CancellationToken token) {
+        InspectTree(source, PlatformPaths.Combine(PlatformPaths.Combine(profileDir, "Code Cache"), "js"), 2, token);
+        InspectTree(source, PlatformPaths.Combine(PlatformPaths.Combine(profileDir, "Code Cache"), "wasm"), 2, token);
+        InspectTree(source, PlatformPaths.Combine(profileDir, "GPUCache"), 2, token);
+        InspectTree(source, PlatformPaths.Combine(profileDir, "DawnWebGPUCache"), 2, token);
+        InspectTree(source, PlatformPaths.Combine(profileDir, "DawnGraphiteCache"), 2, token);
+        InspectTree(source, PlatformPaths.Combine(PlatformPaths.Combine(profileDir, "Service Worker"), "CacheStorage"), 4, token);
+    }
+
+    private void InspectChromiumBrowser(int source, string cacheRoot, string extraUserDataRoot, CancellationToken token) {
+        if (cacheRoot != "" && Directory.Exists(cacheRoot)) {
+            if (!PlatformFs.PlainPath(cacheRoot) || PlatformFs.IsMountPoint(cacheRoot)) {
+                sources[source].skipped = sources[source].skipped + 1;
+            } else {
+                InspectChromiumTopShaders(source, cacheRoot, token);
+                List<string> profiles = Directory.GetDirectories(cacheRoot);
+                for (int j = 0; j < profiles.Count && !token.IsCancellationRequested; j = j + 1) {
+                    string name = profiles[j];
+                    if (name == "" || name == "." || name == ".." || name.Contains("/") || name.Contains("\\")) { continue; }
+                    if (!CachePlan.IsChromiumProfileName(name)) { continue; }
+                    string profile = PlatformPaths.Combine(cacheRoot, name);
+                    string folder = PlatformPaths.Combine(profile, "Cache");
+                    InspectFolder(source, PlatformPaths.Combine(folder, "Cache_Data"), "chrome", token);
+                    InspectFolder(source, folder, "chrome", token);
+                    InspectChromiumProfileExtras(source, profile, token);
+                }
+            }
+        }
+        if (extraUserDataRoot != "" && extraUserDataRoot != cacheRoot && Directory.Exists(extraUserDataRoot)
+            && PlatformFs.PlainPath(extraUserDataRoot) && !PlatformFs.IsMountPoint(extraUserDataRoot)) {
+            InspectChromiumTopShaders(source, extraUserDataRoot, token);
+            List<string> profiles2 = Directory.GetDirectories(extraUserDataRoot);
+            for (int j = 0; j < profiles2.Count && !token.IsCancellationRequested; j = j + 1) {
+                string name = profiles2[j];
+                if (name == "" || name == "." || name == ".." || name.Contains("/") || name.Contains("\\")) { continue; }
+                if (!CachePlan.IsChromiumProfileName(name)) { continue; }
+                InspectChromiumProfileExtras(source, PlatformPaths.Combine(extraUserDataRoot, name), token);
+            }
+        }
+    }
+
+    private void InspectFirefoxRoot(int source, string profilesRoot, CancellationToken token) {
+        if (profilesRoot == "" || !Directory.Exists(profilesRoot)) { return; }
+        if (!PlatformFs.PlainPath(profilesRoot) || PlatformFs.IsMountPoint(profilesRoot)) {
+            sources[source].skipped = sources[source].skipped + 1;
+            return;
+        }
+        List<string> profiles = Directory.GetDirectories(profilesRoot);
+        for (int j = 0; j < profiles.Count && !token.IsCancellationRequested; j = j + 1) {
+            string name = profiles[j];
+            if (name == "" || name == "." || name == ".." || name.Contains("/") || name.Contains("\\")) { continue; }
+            string profile = PlatformPaths.Combine(profilesRoot, name);
+            InspectFolder(source, PlatformPaths.Combine(PlatformPaths.Combine(profile, "cache2"), "entries"), "firefox", token);
+            InspectTree(source, PlatformPaths.Combine(profile, "startupCache"), 2, token);
+            InspectTree(source, PlatformPaths.Combine(profile, "OfflineCache"), 2, token);
+        }
+    }
+
+    private void InspectElectronShell(int source, string appDir, bool includeEditorLogs, CancellationToken token) {
+        if (appDir == "" || !Directory.Exists(appDir)) { return; }
+        string cacheDir = PlatformPaths.Combine(appDir, "Cache");
+        InspectFolder(source, PlatformPaths.Combine(cacheDir, "Cache_Data"), "chrome", token);
+        InspectFolder(source, cacheDir, "chrome", token);
+        InspectTree(source, PlatformPaths.Combine(PlatformPaths.Combine(appDir, "Code Cache"), "js"), 2, token);
+        InspectTree(source, PlatformPaths.Combine(PlatformPaths.Combine(appDir, "Code Cache"), "wasm"), 2, token);
+        InspectTree(source, PlatformPaths.Combine(appDir, "GPUCache"), 2, token);
+        InspectTree(source, PlatformPaths.Combine(appDir, "DawnWebGPUCache"), 2, token);
+        InspectTree(source, PlatformPaths.Combine(appDir, "DawnGraphiteCache"), 2, token);
+        if (includeEditorLogs) {
+            InspectTree(source, PlatformPaths.Combine(appDir, "CachedData"), 3, token);
+            InspectTree(source, PlatformPaths.Combine(appDir, "CachedExtensionVSIXs"), 2, token);
+            InspectTree(source, PlatformPaths.Combine(PlatformPaths.Combine(appDir, "Crashpad"), "completed"), 2, token);
+            InspectTree(source, PlatformPaths.Combine(PlatformPaths.Combine(appDir, "Crashpad"), "reports"), 2, token);
+            InspectTree(source, PlatformPaths.Combine(appDir, "logs"), 3, token);
+        }
+    }
+
+    private void InspectJetBrainsSuite(int source, string jbParent, bool fullSubtrees, CancellationToken token) {
+        if (jbParent == "" || !Directory.Exists(jbParent) || !PlatformFs.PlainPath(jbParent) || PlatformFs.IsMountPoint(jbParent)) { return; }
+        List<string> products = Directory.GetDirectories(jbParent);
+        for (int i = 0; i < products.Count && !token.IsCancellationRequested; i = i + 1) {
+            string p = products[i];
+            if (p == "" || p == "." || p == ".." || p.Contains("/") || p.Contains("\\")) { continue; }
+            string prodDir = PlatformPaths.Combine(jbParent, p);
+            if (fullSubtrees) {
+                InspectTree(source, prodDir, 4, token);
+            } else {
+                InspectTree(source, PlatformPaths.Combine(prodDir, "caches"), 3, token);
+                InspectTree(source, PlatformPaths.Combine(prodDir, "log"), 3, token);
+                InspectTree(source, PlatformPaths.Combine(prodDir, "tmp"), 3, token);
+            }
+        }
+    }
+
+    private void InspectAndroidStudioCaches(int source, string googleDir, bool fullSubtrees, CancellationToken token) {
+        if (googleDir == "" || !Directory.Exists(googleDir) || !PlatformFs.PlainPath(googleDir) || PlatformFs.IsMountPoint(googleDir)) { return; }
+        List<string> subs = Directory.GetDirectories(googleDir);
+        for (int i = 0; i < subs.Count && !token.IsCancellationRequested; i = i + 1) {
+            string s = subs[i];
+            if (!s.StartsWith("AndroidStudio")) { continue; }
+            string prodDir = PlatformPaths.Combine(googleDir, s);
+            if (fullSubtrees) {
+                InspectTree(source, prodDir, 4, token);
+            } else {
+                InspectTree(source, PlatformPaths.Combine(prodDir, "caches"), 3, token);
+                InspectTree(source, PlatformPaths.Combine(prodDir, "log"), 3, token);
+                InspectTree(source, PlatformPaths.Combine(prodDir, "tmp"), 3, token);
+            }
         }
     }
 
     private void InspectSource(int source, CancellationToken token) {
         CacheSource group = sources[source];
-        string root = "";
         #if WINDOWS
         string baseDir = Interop.EnvVar("LOCALAPPDATA");
         if (!PlatformFs.PlainPath(baseDir)) { group.skipped = 1; return; }
-        if (source == 3) {
-            InspectFolder(source, Path.Combine(Path.Combine(Path.Combine(baseDir, "Microsoft"), "Windows"), "Explorer"), "explorer", token);
+        string fixture = Environment.GetEnvironmentVariable("DISKBUTLER_EMPTY_TEST_HOME");
+        bool isolated = fixture != null && fixture != "";
+        string roamingDir = isolated ? Path.Combine(baseDir, "_roaming") : Interop.EnvVar("APPDATA");
+        string homeDir = isolated ? Path.Combine(baseDir, "_home") : Interop.EnvVar("USERPROFILE");
+
+        if (source == 0) {
+            InspectChromiumBrowser(0, Path.Combine(Path.Combine(Path.Combine(baseDir, "Google"), "Chrome"), "User Data"), "", token);
             return;
         }
-        string[] locations = new string[] { "\\Google\\Chrome\\User Data", "\\Microsoft\\Edge\\User Data", "\\Mozilla\\Firefox\\Profiles" };
-        root = baseDir + locations[source];
+        if (source == 1) {
+            InspectChromiumBrowser(1, Path.Combine(Path.Combine(Path.Combine(baseDir, "Microsoft"), "Edge"), "User Data"), "", token);
+            return;
+        }
+        if (source == 2) {
+            InspectFirefoxRoot(2, Path.Combine(Path.Combine(Path.Combine(baseDir, "Mozilla"), "Firefox"), "Profiles"), token);
+            return;
+        }
+        if (source == 3) {
+            InspectChromiumBrowser(3, Path.Combine(Path.Combine(Path.Combine(baseDir, "BraveSoftware"), "Brave-Browser"), "User Data"), "", token);
+            InspectChromiumBrowser(3, Path.Combine(Path.Combine(baseDir, "Chromium"), "User Data"), "", token);
+            InspectChromiumBrowser(3, Path.Combine(Path.Combine(baseDir, "Arc"), "User Data"), "", token);
+            InspectChromiumBrowser(3, Path.Combine(Path.Combine(baseDir, "Vivaldi"), "User Data"), "", token);
+            return;
+        }
+        if (source == 4) {
+            InspectFolder(4, Path.Combine(Path.Combine(Path.Combine(baseDir, "Microsoft"), "Windows"), "Explorer"), "explorer", token);
+            InspectTree(4, Path.Combine(Path.Combine(Path.Combine(baseDir, "Microsoft"), "Windows"), "INetCache"), 4, token);
+            InspectTree(4, Path.Combine(baseDir, "Temp"), 3, token);
+            return;
+        }
+        if (source == 5) {
+            InspectTree(5, Path.Combine(baseDir, "D3DSCache"), 3, token);
+            InspectTree(5, Path.Combine(Path.Combine(baseDir, "NVIDIA"), "DXCache"), 3, token);
+            InspectTree(5, Path.Combine(Path.Combine(baseDir, "NVIDIA"), "GLCache"), 3, token);
+            InspectTree(5, Path.Combine(Path.Combine(baseDir, "AMD"), "DxCache"), 3, token);
+            InspectTree(5, Path.Combine(Path.Combine(baseDir, "Intel"), "ShaderCache"), 3, token);
+            InspectTree(5, Path.Combine(Path.Combine(baseDir, "Microsoft"), "DirectX Shader Cache"), 3, token);
+            return;
+        }
+        if (source == 6) {
+            InspectTree(6, Path.Combine(baseDir, "SquirrelTemp"), 2, token);
+            InspectTree(6, Path.Combine(Path.Combine(Path.Combine(baseDir, "Netease"), "CloudMusic"), "Cache"), 3, token);
+            InspectTree(6, Path.Combine(Path.Combine(baseDir, "bilibili"), "Cache"), 3, token);
+            InspectTree(6, Path.Combine(Path.Combine(baseDir, "Spotify"), "Data"), 3, token);
+            if (PlatformFs.PlainPath(roamingDir)) {
+                string[] apps = new string[] { "Slack", "discord", "Notion", "Figma" };
+                for (int i = 0; i < apps.Length && !token.IsCancellationRequested; i = i + 1) {
+                    InspectElectronShell(6, Path.Combine(roamingDir, apps[i]), false, token);
+                }
+            }
+            return;
+        }
+        if (source == 7) {
+            InspectTree(7, Path.Combine(baseDir, "CrashDumps"), 2, token);
+            InspectTree(7, Path.Combine(Path.Combine(Path.Combine(baseDir, "Microsoft"), "Windows"), "WER"), 3, token);
+            if (PlatformFs.PlainPath(roamingDir)) {
+                InspectTree(7, Path.Combine(Path.Combine(roamingDir, "Tencent"), "Logs"), 3, token);
+                InspectTree(7, Path.Combine(Path.Combine(roamingDir, "WeChat"), "log"), 3, token);
+            }
+            return;
+        }
+        if (source == 8) {
+            InspectTree(8, Path.Combine(Path.Combine(baseDir, "NuGet"), "v3-cache"), 4, token);
+            InspectTree(8, Path.Combine(Path.Combine(baseDir, "Composer"), "files"), 4, token);
+            InspectTree(8, Path.Combine(Path.Combine(baseDir, "Composer"), "repo"), 3, token);
+            if (PlatformFs.PlainPath(homeDir)) {
+                InspectTree(8, Path.Combine(Path.Combine(homeDir, ".composer"), "cache"), 4, token);
+            }
+            return;
+        }
+        if (source == 9) {
+            InspectTree(9, Path.Combine(baseDir, "npm-cache"), 5, token);
+            InspectTree(9, Path.Combine(Path.Combine(baseDir, "Yarn"), "Cache"), 4, token);
+            InspectTree(9, Path.Combine(Path.Combine(baseDir, "pnpm-cache"), "dlx"), 4, token);
+            InspectTree(9, Path.Combine(Path.Combine(baseDir, "pnpm-cache"), "metadata"), 3, token);
+            InspectTree(9, Path.Combine(baseDir, "node-gyp"), 4, token);
+            if (PlatformFs.PlainPath(homeDir)) {
+                InspectTree(9, Path.Combine(Path.Combine(homeDir, ".npm"), "_cacache"), 5, token);
+                InspectTree(9, Path.Combine(Path.Combine(homeDir, ".npm"), "_npx"), 4, token);
+                InspectTree(9, Path.Combine(Path.Combine(Path.Combine(homeDir, ".bun"), "install"), "cache"), 4, token);
+                InspectTree(9, Path.Combine(Path.Combine(Path.Combine(homeDir, ".yarn"), "berry"), "cache"), 3, token);
+            }
+            return;
+        }
+        if (source == 10) {
+            InspectTree(10, Path.Combine(Path.Combine(baseDir, "pip"), "cache"), 5, token);
+            InspectTree(10, Path.Combine(Path.Combine(baseDir, "uv"), "cache"), 5, token);
+            InspectTree(10, Path.Combine(baseDir, "go-build"), 3, token);
+            if (PlatformFs.PlainPath(homeDir)) {
+                InspectTree(10, Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.Combine(homeDir, "go"), "pkg"), "mod"), "cache"), "download"), 5, token);
+            }
+            return;
+        }
+        if (source == 11) {
+            if (PlatformFs.PlainPath(homeDir)) {
+                InspectTree(11, Path.Combine(Path.Combine(Path.Combine(homeDir, ".cargo"), "registry"), "cache"), 3, token);
+                InspectTree(11, Path.Combine(Path.Combine(Path.Combine(homeDir, ".gradle"), "caches"), "build-cache-1"), 3, token);
+                InspectTree(11, Path.Combine(Path.Combine(Path.Combine(Path.Combine(homeDir, ".gradle"), "caches"), "modules-2"), "files-2.1"), 5, token);
+                InspectTree(11, Path.Combine(Path.Combine(homeDir, ".cache"), "zig"), 4, token);
+                InspectTree(11, Path.Combine(Path.Combine(Path.Combine(homeDir, ".cache"), "zan"), "gen"), 4, token);
+                InspectTree(11, Path.Combine(Path.Combine(homeDir, ".android"), "build-cache"), 4, token);
+                InspectTree(11, Path.Combine(Path.Combine(homeDir, ".android"), "cache"), 3, token);
+            }
+            return;
+        }
+        if (source == 12) {
+            if (PlatformFs.PlainPath(roamingDir)) {
+                string[] editors = new string[] { "Code", "Cursor", "Windsurf", "VSCodium" };
+                for (int i = 0; i < editors.Length && !token.IsCancellationRequested; i = i + 1) {
+                    InspectElectronShell(12, Path.Combine(roamingDir, editors[i]), true, token);
+                }
+            }
+            return;
+        }
+        InspectJetBrainsSuite(13, Path.Combine(baseDir, "JetBrains"), false, token);
+        InspectAndroidStudioCaches(13, Path.Combine(baseDir, "Google"), false, token);
         #else
         string home = PlatformPaths.HomeDir();
         if (!PlatformFs.PlainPath(home)) { group.skipped = 1; return; }
+
         #if MACOS
-        string[] locations = new string[] { "/Google/Chrome", "/Microsoft Edge", "/Firefox/Profiles", "/Chromium" };
-        root = home + "/Library/Caches" + locations[source];
-        #else
+        string libCaches = home + "/Library/Caches";
+        string appSupport = home + "/Library/Application Support";
+        string libLogs = home + "/Library/Logs";
+
+        if (source == 0) {
+            InspectChromiumBrowser(0, libCaches + "/Google/Chrome", appSupport + "/Google/Chrome", token);
+            InspectChromiumBrowser(0, libCaches + "/Google/Chrome Canary", appSupport + "/Google/Chrome Canary", token);
+            return;
+        }
+        if (source == 1) {
+            InspectChromiumBrowser(1, libCaches + "/Microsoft Edge", appSupport + "/Microsoft Edge", token);
+            return;
+        }
+        if (source == 2) {
+            InspectFirefoxRoot(2, libCaches + "/Firefox/Profiles", token);
+            return;
+        }
+        if (source == 3) {
+            InspectTree(3, libCaches + "/com.apple.Safari/WebKitCache", 4, token);
+            InspectTree(3, libCaches + "/com.apple.Safari/fsCachedData", 2, token);
+            InspectChromiumBrowser(3, libCaches + "/Chromium", appSupport + "/Chromium", token);
+            InspectChromiumBrowser(3, libCaches + "/BraveSoftware/Brave-Browser", appSupport + "/BraveSoftware/Brave-Browser", token);
+            InspectChromiumBrowser(3, libCaches + "/Arc", appSupport + "/Arc/User Data", token);
+            InspectTree(3, libCaches + "/company.thebrowser.Browser", 4, token);
+            InspectChromiumBrowser(3, libCaches + "/Vivaldi", appSupport + "/Vivaldi", token);
+            return;
+        }
         if (source == 4) {
-            string[] sizes = new string[] { "normal", "large", "x-large", "xx-large" };
-            for (int k = 0; k < sizes.Length; k = k + 1) {
-                InspectFolder(source, home + "/.cache/thumbnails/" + sizes[k], "thumb", token);
+            InspectTree(4, libCaches + "/com.apple.QuickLook.thumbnailcache", 3, token);
+            InspectTree(4, libCaches + "/GeoServices", 3, token);
+            InspectTree(4, libCaches + "/PassKit", 3, token);
+            InspectTree(4, libCaches + "/com.apple.helpd", 3, token);
+            if (Directory.Exists(libCaches) && PlatformFs.PlainPath(libCaches) && !PlatformFs.IsMountPoint(libCaches)) {
+                List<string> subs = Directory.GetDirectories(libCaches);
+                for (int i = 0; i < subs.Count && !token.IsCancellationRequested; i = i + 1) {
+                    if (subs[i].EndsWith(".ShipIt")) {
+                        InspectTree(4, PlatformPaths.Combine(libCaches, subs[i]), 3, token);
+                    }
+                }
             }
             return;
         }
-        string[] locations = new string[] { "/google-chrome", "/microsoft-edge", "/mozilla/firefox", "/chromium" };
-        root = home + "/.cache" + locations[source];
-        #endif
-        #endif
-        if (!Directory.Exists(root)) { return; }
-        if (!PlatformFs.PlainPath(root) || PlatformFs.IsMountPoint(root)) { group.skipped = 1; return; }
-        List<string> profiles = Directory.GetDirectories(root);
-        for (int j = 0; j < profiles.Count && !token.IsCancellationRequested; j = j + 1) {
-            string name = profiles[j];
-            if (name == "" || name == "." || name == ".." || name.Contains("/") || name.Contains("\\")) { continue; }
-            string profile = PlatformPaths.Combine(root, name);
-            if (source == 2) {
-                InspectFolder(source, PlatformPaths.Combine(PlatformPaths.Combine(profile, "cache2"), "entries"), "firefox", token);
-            } else if (name == "Default" || name.StartsWith("Profile ") || name == "Guest Profile") {
-                string folder = PlatformPaths.Combine(profile, "Cache");
-                InspectFolder(source, PlatformPaths.Combine(folder, "Cache_Data"), "chrome", token);
-                InspectFolder(source, folder, "chrome", token);
-            }
+        if (source == 5) {
+            InspectTree(5, libCaches + "/com.apple.metal", 4, token);
+            InspectTree(5, libCaches + "/Unity", 4, token);
+            InspectTree(5, appSupport + "/Steam/steamapps/shadercache", 4, token);
+            return;
         }
+        if (source == 6) {
+            string[] macClientCaches = new string[] {
+                "/com.spotify.client", "/com.tinyspeck.slackmacgap", "/com.hnc.Discord",
+                "/notion.id", "/com.figma.Desktop", "/us.zoom.xos", "/com.netease.163music"
+            };
+            for (int i = 0; i < macClientCaches.Length && !token.IsCancellationRequested; i = i + 1) {
+                InspectTree(6, libCaches + macClientCaches[i], 4, token);
+            }
+            string[] macElectronApps = new string[] { "/Slack", "/discord", "/Notion", "/Figma" };
+            for (int i = 0; i < macElectronApps.Length && !token.IsCancellationRequested; i = i + 1) {
+                InspectElectronShell(6, appSupport + macElectronApps[i], false, token);
+            }
+            return;
+        }
+        if (source == 7) {
+            InspectTree(7, libLogs + "/DiagnosticReports", 3, token);
+            InspectTree(7, libLogs + "/CrashReporter", 3, token);
+            InspectTree(7, appSupport + "/CrashReporter", 3, token);
+            return;
+        }
+        if (source == 8) {
+            InspectTree(8, libCaches + "/Homebrew", 4, token);
+            InspectTree(8, home + "/.homebrew/Caches", 4, token);
+            InspectTree(8, libCaches + "/CocoaPods", 4, token);
+            InspectTree(8, libCaches + "/org.swift.swiftpm", 4, token);
+            InspectTree(8, libCaches + "/NuGet", 4, token);
+            InspectTree(8, home + "/.local/share/NuGet/v3-cache", 4, token);
+            InspectTree(8, libCaches + "/Composer", 4, token);
+            InspectTree(8, home + "/.composer/cache", 4, token);
+            return;
+        }
+        if (source == 9) {
+            InspectTree(9, home + "/.npm/_cacache", 5, token);
+            InspectTree(9, home + "/.npm/_npx", 4, token);
+            InspectTree(9, home + "/.bun/install/cache", 4, token);
+            InspectTree(9, home + "/.yarn/berry/cache", 3, token);
+            InspectTree(9, libCaches + "/Yarn", 4, token);
+            InspectTree(9, home + "/.cache/yarn", 4, token);
+            InspectTree(9, libCaches + "/pnpm/dlx", 4, token);
+            InspectTree(9, libCaches + "/pnpm/metadata", 3, token);
+            InspectTree(9, libCaches + "/pnpm/metadata-v1.3", 3, token);
+            InspectTree(9, home + "/.cache/pnpm/dlx", 4, token);
+            InspectTree(9, home + "/.cache/pnpm/metadata", 3, token);
+            InspectTree(9, libCaches + "/node-gyp", 4, token);
+            InspectTree(9, home + "/.cache/node-gyp", 4, token);
+            InspectTree(9, libCaches + "/typescript", 3, token);
+            InspectTree(9, home + "/.cache/prisma", 4, token);
+            return;
+        }
+        if (source == 10) {
+            InspectTree(10, libCaches + "/pip", 5, token);
+            InspectTree(10, home + "/.cache/pip", 5, token);
+            InspectTree(10, libCaches + "/uv", 5, token);
+            InspectTree(10, home + "/.cache/uv", 5, token);
+            InspectTree(10, libCaches + "/go-build", 3, token);
+            InspectTree(10, home + "/.cache/go-build", 3, token);
+            InspectTree(10, home + "/go/pkg/mod/cache/download", 5, token);
+            InspectTree(10, home + "/.cache/gdown", 3, token);
+            InspectTree(10, home + "/.cache/selenium", 4, token);
+            return;
+        }
+        if (source == 11) {
+            InspectTree(11, home + "/Library/Developer/Xcode/DerivedData", 5, token);
+            InspectTree(11, home + "/Library/Developer/CoreSimulator/Caches", 4, token);
+            InspectTree(11, libCaches + "/com.apple.dt.Xcode", 4, token);
+            InspectTree(11, home + "/.cargo/registry/cache", 3, token);
+            InspectTree(11, home + "/.gradle/caches/build-cache-1", 3, token);
+            InspectTree(11, home + "/.gradle/caches/modules-2/files-2.1", 5, token);
+            InspectTree(11, home + "/.cache/zig", 4, token);
+            InspectTree(11, home + "/.cache/zan/gen", 4, token);
+            InspectTree(11, home + "/.android/build-cache", 4, token);
+            InspectTree(11, home + "/.android/cache", 3, token);
+            return;
+        }
+        if (source == 12) {
+            string[] editors = new string[] { "/Code", "/Cursor", "/Windsurf", "/VSCodium" };
+            for (int i = 0; i < editors.Length && !token.IsCancellationRequested; i = i + 1) {
+                InspectElectronShell(12, appSupport + editors[i], true, token);
+            }
+            return;
+        }
+        InspectJetBrainsSuite(13, libCaches + "/JetBrains", true, token);
+        InspectJetBrainsSuite(13, libLogs + "/JetBrains", true, token);
+        InspectAndroidStudioCaches(13, libCaches + "/Google", true, token);
+        InspectAndroidStudioCaches(13, libLogs + "/Google", true, token);
+        #else
+        string dotCache = home + "/.cache";
+        string dotConfig = home + "/.config";
+
+        if (source == 0) {
+            InspectChromiumBrowser(0, dotCache + "/google-chrome", dotConfig + "/google-chrome", token);
+            return;
+        }
+        if (source == 1) {
+            InspectChromiumBrowser(1, dotCache + "/microsoft-edge", dotConfig + "/microsoft-edge", token);
+            return;
+        }
+        if (source == 2) {
+            InspectFirefoxRoot(2, dotCache + "/mozilla/firefox", token);
+            InspectFirefoxRoot(2, home + "/.mozilla/firefox", token);
+            return;
+        }
+        if (source == 3) {
+            InspectChromiumBrowser(3, dotCache + "/chromium", dotConfig + "/chromium", token);
+            InspectChromiumBrowser(3, dotCache + "/BraveSoftware/Brave-Browser", dotConfig + "/BraveSoftware/Brave-Browser", token);
+            InspectChromiumBrowser(3, dotCache + "/vivaldi", dotConfig + "/vivaldi", token);
+            return;
+        }
+        if (source == 4) {
+            string[] sizes = new string[] { "normal", "large", "x-large", "xx-large" };
+            for (int k = 0; k < sizes.Length; k = k + 1) {
+                InspectFolder(4, dotCache + "/thumbnails/" + sizes[k], "thumb", token);
+            }
+            InspectTree(4, dotCache + "/fontconfig", 2, token);
+            InspectTree(4, dotCache + "/gstreamer-1.0", 2, token);
+            return;
+        }
+        if (source == 5) {
+            InspectTree(5, dotCache + "/mesa_shader_cache", 3, token);
+            InspectTree(5, dotCache + "/mesa_shader_cache_db", 3, token);
+            InspectTree(5, home + "/.nv/ComputeCache", 3, token);
+            InspectTree(5, home + "/.local/share/Steam/steamapps/shadercache", 4, token);
+            return;
+        }
+        if (source == 6) {
+            InspectTree(6, dotCache + "/spotify", 4, token);
+            string[] linuxElectronApps = new string[] { "/Slack", "/discord", "/Notion", "/Figma" };
+            for (int i = 0; i < linuxElectronApps.Length && !token.IsCancellationRequested; i = i + 1) {
+                InspectElectronShell(6, dotConfig + linuxElectronApps[i], false, token);
+            }
+            return;
+        }
+        if (source == 7) {
+            InspectTree(7, dotCache + "/apport", 3, token);
+            return;
+        }
+        if (source == 8) {
+            InspectTree(8, home + "/.local/share/NuGet/v3-cache", 4, token);
+            InspectTree(8, home + "/.composer/cache", 4, token);
+            InspectTree(8, dotCache + "/composer", 4, token);
+            return;
+        }
+        if (source == 9) {
+            InspectTree(9, home + "/.npm/_cacache", 5, token);
+            InspectTree(9, home + "/.npm/_npx", 4, token);
+            InspectTree(9, home + "/.bun/install/cache", 4, token);
+            InspectTree(9, home + "/.yarn/berry/cache", 3, token);
+            InspectTree(9, dotCache + "/yarn", 4, token);
+            InspectTree(9, dotCache + "/pnpm/dlx", 4, token);
+            InspectTree(9, dotCache + "/pnpm/metadata", 3, token);
+            InspectTree(9, dotCache + "/pnpm/metadata-v1.3", 3, token);
+            InspectTree(9, dotCache + "/node-gyp", 4, token);
+            InspectTree(9, dotCache + "/prisma", 4, token);
+            return;
+        }
+        if (source == 10) {
+            InspectTree(10, dotCache + "/pip", 5, token);
+            InspectTree(10, dotCache + "/uv", 5, token);
+            InspectTree(10, dotCache + "/go-build", 3, token);
+            InspectTree(10, home + "/go/pkg/mod/cache/download", 5, token);
+            InspectTree(10, dotCache + "/gdown", 3, token);
+            InspectTree(10, dotCache + "/selenium", 4, token);
+            return;
+        }
+        if (source == 11) {
+            InspectTree(11, home + "/.cargo/registry/cache", 3, token);
+            InspectTree(11, home + "/.gradle/caches/build-cache-1", 3, token);
+            InspectTree(11, home + "/.gradle/caches/modules-2/files-2.1", 5, token);
+            InspectTree(11, dotCache + "/zig", 4, token);
+            InspectTree(11, dotCache + "/zan/gen", 4, token);
+            InspectTree(11, home + "/.android/build-cache", 4, token);
+            InspectTree(11, home + "/.android/cache", 3, token);
+            return;
+        }
+        if (source == 12) {
+            string[] editors = new string[] { "/Code", "/Cursor", "/Windsurf", "/VSCodium" };
+            for (int i = 0; i < editors.Length && !token.IsCancellationRequested; i = i + 1) {
+                InspectElectronShell(12, dotConfig + editors[i], true, token);
+            }
+            return;
+        }
+        InspectJetBrainsSuite(13, dotCache + "/JetBrains", false, token);
+        InspectAndroidStudioCaches(13, dotCache + "/Google", false, token);
+        #endif
+        #endif
     }
 
     public static CachePlan Scan(CancellationToken token, Action<CacheProgress> progress) {
         CachePlan plan = new CachePlan();
         plan.notify = progress;
         plan.cutoff = PlatformFs.CurrentFileTimeTicks() - 7L * CleanupEngine.ONE_DAY_FILETIME_TICKS;
-        for (int i = 0; i < CachePlan.SourceCount(); i = i + 1) { plan.sources.Add(new CacheSource()); }
-        for (int i = 0; i < CachePlan.SourceCount(); i = i + 1) {
+        int totalSources = CachePlan.SourceCount();
+        for (int i = 0; i < totalSources; i = i + 1) { plan.sources.Add(new CacheSource()); }
+        for (int i = 0; i < totalSources; i = i + 1) {
             if (token == null || token.IsCancellationRequested) { break; }
             plan.Publish(i, false);
             try { plan.InspectSource(i, token); }

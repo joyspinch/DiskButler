@@ -350,9 +350,9 @@
   .scan-hero .stop-action { background: #ffda78; }
   .scan-stack { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
   .scan-body { display: flex; flex-direction: row; gap: 16px; flex-grow: 1; min-height: 366px; }
-  .scan-groups { display: flex; flex-direction: column; width: 224px; flex-shrink: 0; gap: 12px; }
-  .scan-block { background: var(--bg-primary); border-radius: 14px; border: 1px solid var(--divider); padding: 14px; gap: 10px; display: flex; flex-direction: column; }
-  .scan-block .group-title { font-weight: bold; font-size: 16px; }
+  .scan-groups { display: flex; flex-direction: column; width: 236px; flex-shrink: 0; gap: 8px; overflow-y: auto; }
+  .scan-block { background: var(--bg-primary); border-radius: 14px; border: 1px solid var(--divider); padding: 10px 12px; gap: 6px; display: flex; flex-direction: column; }
+  .scan-block .group-title { font-weight: bold; font-size: 15px; }
   .scan-select { height: 30px; width: 30px; flex-shrink: 0; }
   .scan-detail { flex-grow: 1; min-width: 0; padding: 14px 20px; gap: 8px; }
   .source-row { display: flex; flex-direction: row; align-items: center; min-height: 52px; gap: 10px; border-bottom: 1px solid var(--divider); flex-shrink: 0; }
@@ -426,6 +426,7 @@
         <progress id="HomeProgress" style="height: 18px;" bind="planPercent"></progress>
         <div class="bar-row">
           <label id="PlanHint" class="secondary grow" bind="planHint"></label>
+          <button class="secondary small" id="ReviewManual" @click="OnNavCleanup">更多清理项目</button>
           <button id="RestorePlan" class="tertiary small" @click="OnRestorePlan">恢复推荐</button>
           <button id="ClearPlan" class="tertiary small" @click="OnClearPlan">全不选</button>
           <button id="ClosePlan" class="tertiary small" @click="OnClosePlan">暂不清理</button>
@@ -443,15 +444,26 @@
             <div id="GroupCard1" class="scan-block">
               <div class="bar-tight">
                 <checkbox class="scan-select" id="GroupPick1" @change="OnGroupPick1"></checkbox>
-                <label class="group-title">系统缩略图</label>
+                <label class="group-title">系统与应用缓存</label>
               </div>
               <label id="GroupInfo1" class="secondary small"></label>
               <button id="GroupOpen1" class="tertiary small" @click="OnGroupOpen1">查看分类</button>
             </div>
-            <div class="scan-block">
-              <label class="group-title">保留个人资料</label>
-              <label class="secondary small" wrap="true">不选照片、文档和登录信息。回收站需单独处理。</label>
-              <button class="tertiary small" id="ReviewManual" @click="OnNavCleanup">更多清理项目</button>
+            <div id="GroupCard2" class="scan-block">
+              <div class="bar-tight">
+                <checkbox class="scan-select" id="GroupPick2" @change="OnGroupPick2"></checkbox>
+                <label class="group-title">开发与包缓存</label>
+              </div>
+              <label id="GroupInfo2" class="secondary small"></label>
+              <button id="GroupOpen2" class="tertiary small" @click="OnGroupOpen2">查看分类</button>
+            </div>
+            <div id="GroupCard3" class="scan-block">
+              <div class="bar-tight">
+                <checkbox class="scan-select" id="GroupPick3" @change="OnGroupPick3"></checkbox>
+                <label class="group-title">编辑器与 IDE</label>
+              </div>
+              <label id="GroupInfo3" class="secondary small"></label>
+              <button id="GroupOpen3" class="tertiary small" @click="OnGroupOpen3">查看分类</button>
             </div>
           </div>
           <div class="scan-block scan-detail">
@@ -459,35 +471,35 @@
             <divider></divider>
             <div class="source-row" id="SourceRow0">
               <checkbox class="scan-select" id="SourcePick0" @change="OnSourcePick0"></checkbox>
-              <div class="tile sky"><iconview icon="globe" size="19"></iconview></div>
+              <div id="SourceTile0" class="tile sky"><iconview id="SourceIcon0" icon="globe" size="19"></iconview></div>
               <div class="scan-stack grow"><label id="SourceName0" class="source-name"></label><label id="SourceState0" class="secondary small"></label></div>
               <label id="SourceBytes0"></label>
               <button class="tertiary small scan-fold" id="SourceOpen0" @click="OnSourceOpen0">展开</button>
             </div>
             <div class="source-row" id="SourceRow1">
               <checkbox class="scan-select" id="SourcePick1" @change="OnSourcePick1"></checkbox>
-              <div class="tile sea"><iconview icon="globe" size="19"></iconview></div>
+              <div id="SourceTile1" class="tile sea"><iconview id="SourceIcon1" icon="globe" size="19"></iconview></div>
               <div class="scan-stack grow"><label id="SourceName1" class="source-name"></label><label id="SourceState1" class="secondary small"></label></div>
               <label id="SourceBytes1"></label>
               <button class="tertiary small scan-fold" id="SourceOpen1" @click="OnSourceOpen1">展开</button>
             </div>
             <div class="source-row" id="SourceRow2">
               <checkbox class="scan-select" id="SourcePick2" @change="OnSourcePick2"></checkbox>
-              <div class="tile iris"><iconview icon="globe" size="19"></iconview></div>
+              <div id="SourceTile2" class="tile iris"><iconview id="SourceIcon2" icon="globe" size="19"></iconview></div>
               <div class="scan-stack grow"><label id="SourceName2" class="source-name"></label><label id="SourceState2" class="secondary small"></label></div>
               <label id="SourceBytes2"></label>
               <button class="tertiary small scan-fold" id="SourceOpen2" @click="OnSourceOpen2">展开</button>
             </div>
             <div class="source-row" id="SourceRow3">
               <checkbox class="scan-select" id="SourcePick3" @change="OnSourcePick3"></checkbox>
-              <div class="tile sky"><iconview icon="globe" size="19"></iconview></div>
+              <div id="SourceTile3" class="tile sky"><iconview id="SourceIcon3" icon="globe" size="19"></iconview></div>
               <div class="scan-stack grow"><label id="SourceName3" class="source-name"></label><label id="SourceState3" class="secondary small"></label></div>
               <label id="SourceBytes3"></label>
               <button class="tertiary small scan-fold" id="SourceOpen3" @click="OnSourceOpen3">展开</button>
             </div>
             <div class="source-row" id="SourceRow4">
               <checkbox class="scan-select" id="SourcePick4" @change="OnSourcePick4"></checkbox>
-              <div class="tile iris"><iconview icon="image" size="19"></iconview></div>
+              <div id="SourceTile4" class="tile iris"><iconview id="SourceIcon4" icon="image" size="19"></iconview></div>
               <div class="scan-stack grow"><label id="SourceName4" class="source-name"></label><label id="SourceState4" class="secondary small"></label></div>
               <label id="SourceBytes4"></label>
               <button class="tertiary small scan-fold" id="SourceOpen4" @click="OnSourceOpen4">展开</button>

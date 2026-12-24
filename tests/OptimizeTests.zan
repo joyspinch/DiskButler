@@ -69,5 +69,45 @@ class OptimizeTests {
         if (plan.Apply(go.Token, null).deletedFiles != 0) { Environment.Exit(9); return; }
         if (CachePlan.Scan(go.Token, null).Apply(stop.Token, null).deletedFiles != 0 || !File.Exists(kept)) { Environment.Exit(10); return; }
         Console.WriteLine("PASS single-use approval and cancellation before delete");
+
+        // 第二阶段：验证非浏览器四大分类缓存（系统崩溃诊断 / 前端 npm 嵌套包缓存 / VS Code 编辑器缓存）均可被扫描并安全清理
+        if (CachePlan.GroupCount() != 4 || CachePlan.SourceCount() < 14) { Environment.Exit(11); return; }
+        #if WINDOWS
+        string crashDir = Path.Combine(home, "CrashDumps");
+        string npmDir = Path.Combine(Path.Combine(Path.Combine(home, "npm-cache"), "content-v2"), "ab");
+        string editorDir = Path.Combine(Path.Combine(Path.Combine(Path.Combine(home, "_roaming"), "Code"), "CachedData"), "rev1");
+        #elif MACOS
+        string crashDir = home + "/Library/Logs/DiagnosticReports";
+        string npmDir = home + "/.npm/_cacache/content-v2/sha512/ab";
+        string editorDir = home + "/Library/Application Support/Code/CachedData/rev1";
+        #else
+        string crashDir = home + "/.cache/apport";
+        string npmDir = home + "/.npm/_cacache/content-v2/sha512/ab";
+        string editorDir = home + "/.config/Code/CachedData/rev1";
+        #endif
+        Directory.CreateDirectoryRecursive(crashDir);
+        Directory.CreateDirectoryRecursive(npmDir);
+        Directory.CreateDirectoryRecursive(editorDir);
+        string oldCrash = PlatformPaths.Combine(crashDir, "app_2026.ips");
+        string newCrash = PlatformPaths.Combine(crashDir, "fresh_today.ips");
+        string oldNpm = PlatformPaths.Combine(npmDir, "tarball_blob");
+        string lockMeta = PlatformPaths.Combine(npmDir, "LOCK");
+        string oldEditor = PlatformPaths.Combine(editorDir, "v8_bytecode.bin");
+        File.WriteAllText(oldCrash, "crashdump"); PlatformFs.SetFileLastWriteTicks(oldCrash, t);
+        File.WriteAllText(newCrash, "recent");
+        File.WriteAllText(oldNpm, "npmtarball"); PlatformFs.SetFileLastWriteTicks(oldNpm, t);
+        File.WriteAllText(lockMeta, "lock"); PlatformFs.SetFileLastWriteTicks(lockMeta, t);
+        File.WriteAllText(oldEditor, "bytecode"); PlatformFs.SetFileLastWriteTicks(oldEditor, t);
+
+        CachePlan multiPlan = CachePlan.Scan(go.Token, null);
+        if (multiPlan.Count(7) != 1 || multiPlan.Count(9) != 1 || multiPlan.Count(12) != 1) { Environment.Exit(12); return; }
+        // 仅清理非浏览器缓存（取消浏览器分组勾选）
+        multiPlan.SelectSource(0, false);
+        CleanupReport multiRep = multiPlan.Apply(go.Token, null);
+        if (multiRep.deletedFiles != 3 || File.Exists(oldCrash) || File.Exists(oldNpm) || File.Exists(oldEditor)
+            || !File.Exists(newCrash) || !File.Exists(lockMeta) || !File.Exists(kept)) {
+            Environment.Exit(13); return;
+        }
+        Console.WriteLine("PASS multi-category non-browser caches (crash, dev packages, editor) scanned and cleaned safely");
     }
 }

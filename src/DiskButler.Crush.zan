@@ -173,7 +173,7 @@ partial class DiskButler {
         if (!crushDemo) { writeBusy = false; }
         bool partialResult = result.skippedFiles > 0 || result.errors.Count > 0;
         bool hit = result.deletedFiles > 0;
-        crushKicker = "垃圾粉碎机   /   旧缓存扫描";
+        crushKicker = "垃圾粉碎机   /   全类旧缓存扫描";
         crushButton = "一键扫描";
         crushLimit = "扫描不会删除文件，查完由你选择。";
         if (crushDemo) {
@@ -201,10 +201,10 @@ partial class DiskButler {
             crushNote = "没有删除任何文件。";
         } else if (partialResult) {
             crushTitle = "有缓存暂时无法处理";
-            crushNote = "未删除文件。请关闭浏览器后重试。";
+            crushNote = "未删除文件。请关闭相关软件后重试。";
         } else {
-            crushTitle = "没有需要清理的缓存";
-            crushNote = "还想腾空间？试试下方的大文件整理。";
+            crushTitle = "没有超过 7 天的旧缓存";
+            crushNote = "近期缓存可在「垃圾清理」查看，或试试下方的大文件整理。";
         }
         globalStatus = crushTitle + " · " + crushNote;
         ShowCrushFrame(!stopped && (crushDemo || hit || !partialResult) ? 22 : 0);

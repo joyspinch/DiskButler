@@ -22,6 +22,8 @@ fi
 
 if [ -n "${ZAN_PKG_DIR:-}" ]; then
     PKG_DIR="$ZAN_PKG_DIR"
+elif [ -d "$ZAN_SDK/packages" ]; then
+    PKG_DIR="$ZAN_SDK/packages"
 elif [ -d "$ZAN_SDK/../zan-packages-split" ]; then
     PKG_DIR="$(cd "$ZAN_SDK/../zan-packages-split" && pwd)"
 else

@@ -86,7 +86,23 @@ partial class DiskButler : Form {
             Console.WriteLine("FAIL cleanup whitelist metadata empty");
             return 1;
         }
-        Console.WriteLine("PASS offscreen GUI smoke test (8 tabs, 7 grids, "
+        for (int g = 0; g < CachePlan.GroupCount(); g = g + 1) {
+            string gk = Convert.ToString(g);
+            if (win.Ctl("GroupCard" + gk) == null || win.Ctl("GroupPick" + gk) == null
+                || win.Ctl("GroupInfo" + gk) == null || win.Ctl("GroupOpen" + gk) == null) {
+                Console.WriteLine("FAIL missing home scan group control for group " + gk);
+                return 1;
+            }
+        }
+        for (int s = 0; s < 5; s = s + 1) {
+            string sk = Convert.ToString(s);
+            if (win.Ctl("SourceTile" + sk) == null || win.Ctl("SourceIcon" + sk) == null) {
+                Console.WriteLine("FAIL missing dynamic source icon/tile control at slot " + sk);
+                return 1;
+            }
+        }
+        Console.WriteLine("PASS offscreen GUI smoke test (8 tabs, 7 grids, 4 cache groups, "
+            + Convert.ToString(CachePlan.SourceCount()) + " home sources, "
             + Convert.ToString(win.driveRoots.Count) + " volume(s), "
             + Convert.ToString(win.cleanupRows.Count) + " cleanup rules)");
         return 0;
@@ -121,6 +137,10 @@ partial class DiskButler : Form {
         b.Handle("OnGroupOpen0", () => { DiskButler w = self.Target; if (w != null) { w.ChangeGroup(0); } });
         b.Handle("OnGroupPick1", () => { DiskButler w = self.Target; if (w != null) { w.ToggleGroup(1); } });
         b.Handle("OnGroupOpen1", () => { DiskButler w = self.Target; if (w != null) { w.ChangeGroup(1); } });
+        b.Handle("OnGroupPick2", () => { DiskButler w = self.Target; if (w != null) { w.ToggleGroup(2); } });
+        b.Handle("OnGroupOpen2", () => { DiskButler w = self.Target; if (w != null) { w.ChangeGroup(2); } });
+        b.Handle("OnGroupPick3", () => { DiskButler w = self.Target; if (w != null) { w.ToggleGroup(3); } });
+        b.Handle("OnGroupOpen3", () => { DiskButler w = self.Target; if (w != null) { w.ChangeGroup(3); } });
         b.Handle("OnSourcePick0", () => { DiskButler w = self.Target; if (w != null) { w.ToggleSource(0); } });
         b.Handle("OnSourceOpen0", () => { DiskButler w = self.Target; if (w != null) { w.OpenPlanSource(0); } });
         b.Handle("OnLeafPick0", () => { DiskButler w = self.Target; if (w != null) { w.LeafAction(0, false); } });
@@ -495,7 +515,7 @@ partial class DiskButler : Form {
             if (app.SkinIndexOf(activeSkinName) < 0) { activeSkinName = "obsidian"; }
             app.ApplySkinName(activeSkinName);
             WeakReference<DiskButler> self = new WeakReference<DiskButler>(this);
-            app.Skin.themeMenuChange.Add(() => {
+            app.themeMenuChange.Add(() => {
                 DiskButler w = self.Target;
                 if (w != null) { w.OnSkinChanged(); }
             });
@@ -673,8 +693,8 @@ partial class DiskButler : Form {
     string motionLabel = "动效已开";
     string soundLabel = "音效已开";
     string crushTitle = "一拳粉碎旧缓存";
-    string crushKicker = "垃圾粉碎机   /   旧缓存扫描";
-    string crushNote = "保留照片、文档、下载和浏览器登录信息。";
+    string crushKicker = "垃圾粉碎机   /   全类旧缓存扫描";
+    string crushNote = "扫描浏览器、系统应用、开发工具链与编辑器旧缓存，保留个人文件与登录态。";
     string crushStopLabel = "停止优化";
     string crushButton = "一键扫描";
     string crushLimit = "扫描不会删除文件，查完由你选择。";
